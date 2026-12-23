@@ -104,6 +104,7 @@ language = "auto"          # auto | en | hi
 threads = 4                # 4 is the sweet spot; more threads barely help and steal CPU
 unload_after_minutes = 0   # 0 = keep resident; >0 unloads the model after N idle minutes
 flash_attn = false         # true = ~25% less RAM but ~1.8x slower on CPU (measured)
+use_gpu = true             # use the GPU when the build supports it (falls back to CPU)
 beam_size = 5              # 1 = greedy (fastest); >1 = beam search, more accurate, ~13% slower
 
 [cloud]                    # only used when [model] engine = "cloud"

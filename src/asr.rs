@@ -42,6 +42,8 @@ pub struct WorkerConfig {
     pub language: String,
     pub initial_prompt: String,
     pub flash_attn: bool,
+    /// Run on the GPU when the build has a GPU backend and the machine has a device.
+    pub use_gpu: bool,
     /// 1 = greedy, >1 = beam search.
     pub beam_size: usize,
     /// 0 = keep resident forever; >0 = drop the model after this many idle minutes.
@@ -86,6 +88,9 @@ impl AsrEngine {
         // Off by default: flash attention cuts idle RAM (~500 -> ~360 MB for small) but was ~1.8x
         // slower on CPU with quantized models on the test machine. Opt in via [model] flash_attn.
         cparams.flash_attn(cfg.flash_attn);
+        // The Vulkan build auto-picks a GPU device; a CPU-only build ignores this.
+        // Measured on the 680M: large-v3-turbo 8.8 s -> 3.1 s, small 2.4 s -> 4.6 s (cold).
+        cparams.use_gpu(cfg.use_gpu);
         let ctx = WhisperContext::new_with_params(path_str, cparams)
             .with_context(|| format!("loading whisper model {}", cfg.model_path.display()))?;
         let state = ctx.create_state().context("creating whisper state")?;

@@ -5,6 +5,11 @@ edition = "2021"
 description = "Grim - low-memory local dictation for Windows (English + Hindi) powered by whisper.cpp"
 license = "MIT"
 
+[features]
+# GPU inference through whisper.cpp's Vulkan backend (Radeon 680M here).
+# Building this needs VULKAN_SDK with Include/vulkan, Lib and Bin/glslc.exe.
+gpu = ["whisper-rs/vulkan"]
+
 [dependencies]
 anyhow = "1"
 arboard = "3"

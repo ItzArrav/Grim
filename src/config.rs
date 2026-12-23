@@ -96,6 +96,8 @@ pub struct ModelConfig {
     pub unload_after_minutes: u64,
     /// whisper.cpp flash attention: ~25% less RAM but measurably slower on CPU (measured ~1.8x on Ryzen 7735HS).
     pub flash_attn: bool,
+    /// Use the GPU (Vulkan build) when one is available. Falls back to the CPU automatically.
+    pub use_gpu: bool,
     /// 1 = greedy (fastest). >1 = beam search, more accurate but slower (5 is a good accuracy try).
     pub beam_size: usize,
 }
@@ -109,6 +111,7 @@ impl Default for ModelConfig {
             threads: 4,
             unload_after_minutes: 0,
             flash_attn: false,
+            use_gpu: true,
             // Beam search costs ~13% more time on this CPU and is noticeably more accurate on
             // short/quiet clips; set 1 for the fastest greedy decode.
             beam_size: 5,
