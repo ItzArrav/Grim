@@ -53,12 +53,105 @@ pub fn clean(raw: &str, replacements: &[(String, String)]) -> String {
         return String::new();
     }
 
+    text = fix_grim_name(&text);
     for (from, to) in replacements {
         if !from.is_empty() {
             text = text.replace(from.as_str(), to.as_str());
         }
     }
     text.trim().to_string()
+}
+
+// ----------------------------- the product name -----------------------------
+
+/// Greetings after which a name is expected ("hi Graham" is really "hi Grim").
+const GREETINGS: &[&str] = &[
+    "hi",
+    "hello",
+    "hey",
+    "hai",
+    "yo",
+    "hola",
+    "namaste",
+    "namaskar",
+    // Devanagari greetings, in case the clip was detected as Hindi
+    "\u{939}\u{93e}\u{92f}",  // \u{939}\u{93e}\u{92f}
+    "\u{939}\u{947}\u{932}\u{94b}", // \u{939}\u{947}\u{932}\u{94b}
+    "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}", // \u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}
+];
+
+/// Spellings whisper produces for "Grim" that are always the product name.
+const GRIM_EXACT: &[&str] = &["grim", "grimm", "grym"];
+
+/// Devanagari renderings of "Grim" ( /  / ).
+const GRIM_DEVANAGARI: &[&str] = &[
+    "\u{917}\u{94d}\u{930}\u{93f}\u{92e}",
+    "\u{917}\u{94d}\u{930}\u{940}\u{92e}",
+    "\u{917}\u{943}\u{92e}",
+];
+
+/// Levenshtein distance, capped for short words.
+fn distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// Keeps the product name "Grim" intact whatever whisper heard:
+/// exact variants (grimm, grym, grin, Devanagari) always become Grim, and a word that is
+/// close to "grim" right after a greeting does too ("hi Graham" -> "hi Grim").
+fn fix_grim_name(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_greeting = false;
+    for (i, word) in text.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if word.is_empty() {
+            continue;
+        }
+        // split the core from leading/trailing punctuation
+        let start = word
+            .char_indices()
+            .find(|(_, c)| c.is_alphanumeric())
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let end = word
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_alphanumeric())
+            .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(word.len());
+        let (pre, core, post) = (&word[..start], &word[start..end], &word[end..]);
+        let lower = core.to_lowercase();
+
+        let is_greeting = GREETINGS.contains(&lower.as_str());
+        let exact = GRIM_EXACT.contains(&lower.as_str()) || GRIM_DEVANAGARI.contains(&core);
+        let near_after_greeting = prev_greeting
+            && core.is_ascii()
+            && core.chars().count() <= 8
+            && distance(&lower, "grim") <= 3;
+
+        if exact || near_after_greeting {
+            out.push_str(pre);
+            out.push_str("Grim");
+            out.push_str(post);
+        } else {
+            out.push_str(word);
+        }
+        prev_greeting = is_greeting;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -87,5 +180,23 @@ mod tests {
     fn applies_replacements() {
         let reps = vec![("grin".to_string(), "Grim".to_string())];
         assert_eq!(clean("i use grin daily", &reps), "i use Grim daily");
+    }
+
+    #[test]
+    fn keeps_the_name_grim() {
+        // exact variants, any case
+        assert_eq!(clean("hello grim", &[]), "hello Grim");
+        assert_eq!(clean("Hello Grimm!", &[]), "Hello Grim!");
+        // near miss right after a greeting
+        assert_eq!(clean("hi Graham, how are you", &[]), "hi Grim, how are you");
+        assert_eq!(clean("hey gram", &[]), "hey Grim");
+        // Devanagari rendering of the name
+        assert_eq!(
+            clean("\u{939}\u{93e}\u{92f} \u{917}\u{94d}\u{930}\u{93f}\u{92e}", &[]),
+            "\u{939}\u{93e}\u{92f} Grim"
+        );
+        // but Graham is left alone when it is not a name after a greeting
+        assert_eq!(clean("send it to Graham", &[]), "send it to Graham");
+        assert_eq!(clean("a big grin", &[]), "a big grin");
     }
 }

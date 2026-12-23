@@ -6,12 +6,12 @@ burst CPU only for the second or two it takes to transcribe a clip.
 
 ## Download
 
-The built Windows app is committed to this repo: **[dist/grim.exe](dist/grim.exe)**
-(direct link: `https://github.com/ItzArrav/Grim/raw/main/dist/grim.exe`).
+**[Download Grim for Windows](https://github.com/ItzArrav/Grim/raw/main/dist/grim.exe)** - single `.exe`, no install. Just run it.
 
-It is a single portable exe with no installer — put it in a folder you own (next to `grim.toml` and
-a `models` folder, or just run it and download models from the Models page). The file name stays
-`grim.exe` (Windows file names are conventionally lowercase); the app itself is **Grim**.
+The binary is committed at [dist/grim.exe](dist/grim.exe), so the link always serves the latest build
+in this repo. Put it in a folder you own (next to `grim.toml` and a `models` folder), or just run it
+and download models from the Models page. The file name stays `grim.exe` (Windows file names are
+conventionally lowercase); the app itself is **Grim**.
 
 > Status: **Phase 2** — dictation, tray icon, history and the on-demand dashboard work end to end.
 > See [Roadmap](#roadmap).
