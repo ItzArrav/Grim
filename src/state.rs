@@ -320,6 +320,14 @@ impl Shared {
         }
     }
 
+    /// True when the dashboard is open and one of its text fields has keyboard focus,
+    /// so dictation should be typed into that field rather than skipped.
+    pub fn ui_text_focused(&self) -> bool {
+        let ctx = lock(&self.ui_ctx).clone();
+        ctx.map(|c| c.memory(|m| m.focused().is_some()))
+            .unwrap_or(false)
+    }
+
     pub fn notify(&self) {
         if let Some(ctx) = lock(&self.ui_ctx).as_ref() {
             ctx.request_repaint();

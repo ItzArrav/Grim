@@ -460,7 +460,7 @@ impl Core {
                         .notice(NoticeKind::Info, "Nothing recognized \u{2014} try speaking a little louder");
                 } else {
                     let words = text.split_whitespace().count();
-                    let target = if foreground::foreground_is_self() {
+                    let target = if foreground::foreground_is_self() && !self.shared.ui_text_focused() {
                         // Focused on Grim's own dashboard: keep the text in history only.
                         self.shared.notice(
                             NoticeKind::Info,
