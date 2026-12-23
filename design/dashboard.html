@@ -1,0 +1,1000 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>grim — Dictation dashboard (design mock)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400;14..32,500;14..32,600;14..32,700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --stage:#F1F0EC;
+    --sheet:#FFFFFF;
+    --side:#FAF9F6;
+    --ink:#16150F;
+    --ink-2:#4B4941;
+    --ink-3:#8A877D;
+    --ink-4:#AEABA0;
+    --line:#ECEAE4;
+    --line-soft:#F2F1EC;
+    --line-strong:#DFDCD4;
+    --fill:#F4F3EF;
+    --fill-2:#ECEAE4;
+    --green:#237A4C;
+    --green-bg:#E8F4EC;
+    --rose:#A63E73;
+    --rose-bg:#FAEEF4;
+    --blue:#3A62A8;
+    --blue-bg:#EDF3FB;
+    --r-card:16px;
+    --r-ctl:10px;
+    --shadow-card:0 1px 2px rgba(22,21,15,.03);
+    --shadow-pop:0 1px 2px rgba(22,21,15,.05), 0 14px 30px -18px rgba(22,21,15,.28);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    background:var(--stage);
+    color:var(--ink);
+    font-family:"Inter","Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
+    font-optical-sizing:auto;
+    font-size:14px;
+    line-height:1.45;
+    -webkit-font-smoothing:antialiased;
+    text-rendering:optimizeLegibility;
+  }
+  button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+  input{font:inherit;color:inherit}
+  svg.ic{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}
+  svg.ic.sm{width:15px;height:15px}
+  svg.ic.xs{width:13px;height:13px}
+  svg.ic.fill{fill:currentColor;stroke:none}
+  .tnum{font-variant-numeric:tabular-nums}
+
+  /* stage + sheet (in the real app the sheet is simply the window) */
+  .stage{min-height:100vh;display:flex;justify-content:center;align-items:flex-start;padding:44px 40px 56px}
+  .sheet{
+    width:1360px;height:900px;flex:none;position:relative;
+    background:var(--sheet);border-radius:22px;overflow:hidden;
+    border:1px solid rgba(22,21,15,.07);
+    box-shadow:0 1px 0 rgba(255,255,255,.7) inset, 0 40px 90px -40px rgba(30,25,12,.28), 0 4px 14px rgba(30,25,12,.05);
+    display:flex;
+  }
+  .sheet-note{
+    position:absolute;left:50%;transform:translateX(-50%);top:calc(100% + 16px);
+    font-size:12px;color:var(--ink-3);white-space:nowrap;
+  }
+
+  /* sidebar */
+  .sidebar{
+    width:250px;flex:none;background:var(--side);border-right:1px solid var(--line);
+    display:flex;flex-direction:column;min-height:0;
+  }
+  .brand{display:flex;align-items:center;gap:9px;padding:20px 14px 16px 18px}
+  .logo{
+    width:30px;height:30px;border-radius:9px;background:var(--ink);color:#fff;
+    display:grid;place-items:center;flex:none;
+    box-shadow:0 1px 2px rgba(0,0,0,.25), inset 0 1px 0 rgba(255,255,255,.12);
+  }
+  .logo svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2.1;stroke-linecap:round}
+  .wordmark{font-size:20px;font-weight:650;letter-spacing:-.035em;line-height:1}
+  .tag{
+    font-size:10.5px;font-weight:550;color:var(--ink-3);border:1px solid var(--line-strong);
+    border-radius:6px;padding:1.5px 6px;line-height:1.3;background:#fff;
+  }
+  .icon-btn{
+    margin-left:auto;width:30px;height:30px;border-radius:8px;display:grid;place-items:center;
+    color:var(--ink-3);transition:background .12s,color .12s;
+  }
+  .icon-btn:hover{background:var(--fill);color:var(--ink-2)}
+  .side-scroll{flex:1;overflow-y:auto;padding:2px 12px 8px;min-height:0}
+  .side-label{
+    font-size:11.5px;font-weight:550;color:var(--ink-3);letter-spacing:.005em;
+    padding:12px 8px 6px;
+  }
+  .side-label:first-child{padding-top:4px}
+  .nav{display:flex;flex-direction:column;gap:2px}
+  .nav-item{
+    display:flex;align-items:center;gap:10px;height:36px;padding:0 9px;border-radius:10px;
+    font-size:13.5px;font-weight:500;color:var(--ink-2);text-align:left;width:100%;
+    border:1px solid transparent;transition:background .12s,color .12s;
+  }
+  .nav-item .ic{color:var(--ink-3);transition:color .12s}
+  .nav-item:hover{background:var(--fill)}
+  .nav-item:hover .ic{color:var(--ink-2)}
+  .nav-item.active{
+    background:#fff;border-color:var(--line);color:var(--ink);font-weight:550;
+    box-shadow:var(--shadow-card);
+  }
+  .nav-item.active .ic{color:var(--ink)}
+  .nav-item .right{margin-left:auto;font-size:11px;color:var(--ink-4);font-weight:450}
+  .model-item .dot{width:6px;height:6px;border-radius:50%;background:var(--line-strong);flex:none;margin:0 1px}
+  .model-item.active .dot{background:#2E9D63;box-shadow:0 0 0 3px rgba(46,157,99,.13)}
+  .model-item .mono{font-size:12.5px;font-weight:500;letter-spacing:-.005em}
+  .model-item .right{font-variant-numeric:tabular-nums}
+  .side-foot{
+    border-top:1px solid var(--line);padding:12px 16px 14px;display:flex;flex-direction:column;gap:8px;
+  }
+  .status{display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:550;color:var(--ink-2)}
+  .status .dot{width:7px;height:7px;border-radius:50%;background:#2E9D63;box-shadow:0 0 0 3px rgba(46,157,99,.14)}
+  .status .ver{margin-left:auto;font-size:11px;font-weight:450;color:var(--ink-4);letter-spacing:.01em}
+  .status-sub{font-size:11.5px;color:var(--ink-3);line-height:1.4}
+  .status-sub b{font-weight:550;color:var(--ink-2)}
+
+  /* main */
+  .main{flex:1;min-width:0;display:flex;flex-direction:column;min-height:0;background:#fff}
+  .main-scroll{flex:1;overflow-y:auto;padding:26px 30px 28px 30px;min-height:0}
+  .view{display:none}
+  .view.active{display:block;animation:fade .18s ease}
+  @keyframes fade{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+
+  .page-head{display:flex;align-items:flex-start;gap:16px;margin-bottom:22px}
+  .page-title{font-size:27px;font-weight:650;letter-spacing:-.027em;line-height:1.15;margin:0}
+  .page-sub{font-size:13px;color:var(--ink-3);margin:5px 0 0;letter-spacing:-.005em}
+  .head-tools{margin-left:auto;display:flex;align-items:center;gap:8px;flex:none;padding-top:2px}
+  .search{
+    display:flex;align-items:center;gap:8px;height:38px;width:236px;padding:0 9px 0 11px;
+    border:1px solid var(--line);border-radius:var(--r-ctl);background:#fff;color:var(--ink-3);
+    transition:border-color .12s, box-shadow .12s;
+  }
+  .search:focus-within{border-color:#CFCCC2;box-shadow:0 0 0 3px rgba(22,21,15,.045);color:var(--ink-2)}
+  .search input{border:0;outline:0;background:transparent;flex:1;min-width:0;font-size:13px;color:var(--ink)}
+  .search input::placeholder{color:var(--ink-4)}
+  .kbd{
+    font-size:10.5px;font-weight:550;color:var(--ink-3);border:1px solid var(--line);
+    background:var(--fill);border-radius:5px;padding:1px 5px;line-height:1.5;flex:none;
+  }
+  .btn{
+    display:inline-flex;align-items:center;gap:7px;height:38px;padding:0 13px;border-radius:var(--r-ctl);
+    font-size:13px;font-weight:550;letter-spacing:-.005em;white-space:nowrap;
+    transition:background .12s,border-color .12s,color .12s,box-shadow .12s;
+  }
+  .btn-secondary{border:1px solid var(--line);background:#fff;color:var(--ink-2)}
+  .btn-secondary:hover{border-color:var(--line-strong);color:var(--ink);background:#FDFCFB}
+  .btn-primary{background:var(--ink);color:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22), inset 0 1px 0 rgba(255,255,255,.1)}
+  .btn-primary:hover{background:#27261F}
+  .btn-primary.rec{background:#B3261E}
+  .btn-primary.rec:hover{background:#9E211A}
+  .btn-ghost{color:var(--ink-2)}
+  .btn-ghost:hover{background:var(--fill);color:var(--ink)}
+  .btn-sm{height:32px;padding:0 11px;font-size:12.5px;border-radius:9px}
+
+  .card{background:#fff;border:1px solid var(--line);border-radius:var(--r-card);box-shadow:var(--shadow-card)}
+
+  /* dictation layout */
+  .hero-grid{display:grid;grid-template-columns:minmax(0,1fr) 264px;gap:14px;align-items:stretch}
+  .hero{
+    padding:24px 24px 20px;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    text-align:center;min-height:368px;position:relative;overflow:hidden;
+  }
+  .hero-hint{display:flex;align-items:center;gap:7px;flex-wrap:wrap;justify-content:center;font-size:15px;font-weight:550;letter-spacing:-.012em}
+  .keycap{
+    display:inline-flex;align-items:center;justify-content:center;height:26px;min-width:26px;padding:0 8px;
+    border-radius:7px;background:#FBFBF9;border:1px solid #E3E1DA;border-bottom-width:2px;
+    font-size:12px;font-weight:600;color:#35332D;letter-spacing:-.005em;line-height:1;
+    box-shadow:0 1px 0 rgba(22,21,15,.03);
+  }
+  .keycap.wide{padding:0 9px}
+  .hero-sub{font-size:12.5px;color:var(--ink-3);margin-top:8px;letter-spacing:-.003em}
+  .hero-sub em{font-style:normal;color:var(--ink-2);font-weight:500}
+
+  .pill{
+    margin-top:22px;display:flex;align-items:center;gap:14px;height:58px;padding:0 9px;
+    border-radius:999px;background:#fff;border:1px solid var(--line);box-shadow:var(--shadow-pop);
+    transition:border-color .15s, box-shadow .15s;
+  }
+  .pill:hover{border-color:var(--line-strong)}
+  .pill-btn{
+    width:38px;height:38px;border-radius:50%;display:grid;place-items:center;flex:none;
+    transition:background .12s, transform .08s, opacity .12s;
+  }
+  .pill-btn:active{transform:scale(.95)}
+  .pill-btn.dark{background:var(--ink);color:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25)}
+  .pill-btn.dark:hover{background:#2B2A23}
+  .pill-btn.light{background:var(--fill);border:1px solid var(--line);color:var(--ink-2)}
+  .pill-btn.light:hover{background:var(--fill-2);color:var(--ink)}
+  .pill-btn:disabled{opacity:.38;cursor:default;pointer-events:none}
+  .pill-btn.dark:disabled{opacity:1}
+  .bars{display:flex;align-items:center;gap:3px;height:32px;padding:0 2px;min-width:176px;justify-content:center}
+  .bars i{
+    display:block;width:3px;border-radius:2px;background:#2A2822;transform-origin:center;
+    height:calc(var(--h) * 1px);opacity:.92;transition:height .18s ease, opacity .2s;
+  }
+  .pill.recording .bars i{animation:bar .9s ease-in-out infinite alternate;animation-delay:calc(var(--d) * -1ms);opacity:1}
+  .pill.recording{border-color:#E4DCD6}
+  .pill.recording .pill-btn.light{background:var(--ink);border-color:var(--ink);color:#fff}
+  .pill.recording .pill-btn.dark{background:var(--fill);border:1px solid var(--line);color:var(--ink-2)}
+  @keyframes bar{0%{height:calc(var(--h) * .35px)}100%{height:calc(var(--h) * 1.35px)}}
+
+  .quote{
+    margin:20px auto 0;max-width:560px;min-height:44px;font-size:13.5px;line-height:1.55;
+    color:#3D3B35;letter-spacing:-.004em;transition:color .15s;
+  }
+  .quote.live{color:var(--ink)}
+  .quote .caret{
+    display:inline-block;width:1.5px;height:1.05em;background:var(--ink);vertical-align:-2px;margin-left:2px;
+    animation:blink 1s steps(1) infinite;border-radius:1px;
+  }
+  @keyframes blink{50%{opacity:0}}
+  .quote-label{
+    display:block;font-size:10.5px;font-weight:600;letter-spacing:.07em;text-transform:uppercase;
+    color:var(--ink-4);margin-bottom:5px;
+  }
+  .chips{display:flex;align-items:center;justify-content:center;gap:7px;flex-wrap:wrap;margin-top:18px}
+  .chips .label{font-size:12px;color:var(--ink-3);margin-right:2px}
+  .chip{
+    display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 11px;border-radius:999px;
+    border:1px solid var(--line);background:#fff;font-size:12px;font-weight:500;color:var(--ink-2);
+    letter-spacing:-.003em;transition:background .12s,color .12s,border-color .12s,box-shadow .12s;
+  }
+  .chip:hover{border-color:var(--line-strong);color:var(--ink)}
+  .chip.active{background:var(--ink);border-color:var(--ink);color:#fff;box-shadow:0 1px 2px rgba(0,0,0,.2)}
+  .chip .dev{font-weight:600}
+  .chip.soft.active{background:#fff;border-color:var(--line-strong);color:var(--ink);box-shadow:var(--shadow-card)}
+  .chips .vr{width:1px;height:18px;background:var(--line);margin:0 4px}
+  .chip-select .caret{margin-left:1px;color:var(--ink-3)}
+
+  /* stats */
+  .stats{display:flex;flex-direction:column;gap:14px}
+  .stat{flex:1;padding:15px 16px 14px;display:flex;flex-direction:column;justify-content:space-between;min-height:112px}
+  .stat-top{display:flex;align-items:center;gap:9px}
+  .stat-ic{
+    width:28px;height:28px;border-radius:999px;background:var(--fill);display:grid;place-items:center;color:var(--ink-2);flex:none;
+  }
+  .stat-label{font-size:12.5px;font-weight:500;color:var(--ink-2);letter-spacing:-.004em}
+  .stat-bottom{display:flex;align-items:baseline;gap:8px}
+  .stat-value{font-size:25px;font-weight:650;letter-spacing:-.03em;line-height:1;color:var(--ink)}
+  .delta{
+    display:inline-flex;align-items:center;gap:2px;height:20px;padding:0 7px;border-radius:999px;
+    background:var(--green-bg);color:var(--green);font-size:11px;font-weight:600;letter-spacing:0;
+    transform:translateY(-2px);
+  }
+  .stat-sub{margin-left:auto;font-size:11.5px;color:var(--ink-4);white-space:nowrap}
+
+  /* recent list */
+  .list-card{margin-top:14px;overflow:hidden}
+  .list-head{display:flex;align-items:center;gap:9px;padding:15px 16px 11px 18px}
+  .list-title{font-size:14px;font-weight:600;letter-spacing:-.012em}
+  .count-pill{
+    font-size:11px;font-weight:550;color:var(--ink-2);background:var(--fill);border-radius:999px;padding:2px 8px;
+    font-variant-numeric:tabular-nums;
+  }
+  .list-more{margin-left:auto;display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:550;color:var(--ink-2);padding:4px 6px;border-radius:7px}
+  .list-more:hover{background:var(--fill);color:var(--ink)}
+  .rows{display:flex;flex-direction:column}
+  .row{
+    display:flex;align-items:center;gap:12px;padding:11px 12px 11px 16px;border-top:1px solid var(--line-soft);
+    transition:background .1s;text-align:left;width:100%;
+  }
+  .row:hover{background:#FBFBF9}
+  .row-ic{
+    width:34px;height:34px;border-radius:999px;background:#FAF9F7;border:1px solid var(--line);display:grid;place-items:center;
+    color:var(--ink-2);flex:none;
+  }
+  .row-main{flex:1;min-width:0}
+  .row-text{font-size:13.25px;font-weight:500;color:var(--ink);letter-spacing:-.006em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .row-meta{display:flex;align-items:center;gap:6px;margin-top:3px;font-size:11.5px;color:var(--ink-4);white-space:nowrap;overflow:hidden}
+  .row-meta .sep{opacity:.65}
+  .row-meta .lang{color:var(--ink-3);font-weight:500}
+  .row-meta .lang.hi{color:var(--rose);background:var(--rose-bg);border-radius:5px;padding:0 5px;line-height:1.55;font-weight:550}
+  .row-meta .lang.en{color:var(--blue);background:var(--blue-bg);border-radius:5px;padding:0 5px;line-height:1.55;font-weight:550}
+  .row-time{font-size:11.5px;color:var(--ink-4);white-space:nowrap;flex:none;font-variant-numeric:tabular-nums}
+  .row .kebab{width:28px;height:28px;border-radius:7px;display:grid;place-items:center;color:var(--ink-4);flex:none}
+  .row .kebab:hover{background:var(--fill);color:var(--ink-2)}
+  .empty{padding:28px 18px;border-top:1px solid var(--line-soft);font-size:13px;color:var(--ink-3);text-align:center;display:none}
+
+  /* history view */
+  .day-label{font-size:11.5px;font-weight:600;letter-spacing:.005em;color:var(--ink-3);padding:16px 18px 6px;border-top:1px solid var(--line-soft)}
+  .day-label:first-child{border-top:0;padding-top:14px}
+  .history-card .row{border-top:1px solid var(--line-soft)}
+
+  /* settings view */
+  .settings-grid{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:14px;align-items:start}
+  .settings-col{display:flex;flex-direction:column;gap:14px}
+  .set-card{padding:18px 18px 16px}
+  .set-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:14px}
+  .set-ic{width:32px;height:32px;border-radius:9px;background:var(--fill);display:grid;place-items:center;color:var(--ink-2);flex:none}
+  .set-title{font-size:13.5px;font-weight:600;letter-spacing:-.012em;line-height:1.25}
+  .set-desc{font-size:12px;color:var(--ink-3);margin-top:2px;line-height:1.45}
+  .field-label{font-size:11.5px;font-weight:550;color:var(--ink-3);margin:0 0 7px}
+  .field + .field{margin-top:14px}
+  .seg{display:inline-flex;padding:3px;border-radius:10px;background:var(--fill);gap:2px}
+  .seg button{height:28px;padding:0 11px;border-radius:7px;font-size:12px;font-weight:500;color:var(--ink-3);display:inline-flex;align-items:center;gap:6px;transition:background .12s,color .12s}
+  .seg button:hover{color:var(--ink-2)}
+  .seg button.on{background:#fff;color:var(--ink);font-weight:550;box-shadow:0 1px 2px rgba(22,21,15,.09)}
+  .opt-row{
+    display:flex;align-items:center;gap:11px;padding:9px 10px;border-radius:10px;border:1px solid transparent;
+    width:100%;text-align:left;transition:background .12s,border-color .12s;
+  }
+  .opt-row:hover{background:#FBFBF9}
+  .opt-row.on{background:#FBFBF9;border-color:var(--line)}
+  .radio{width:16px;height:16px;border-radius:50%;border:1.5px solid #CFCCC2;flex:none;display:grid;place-items:center;background:#fff}
+  .opt-row.on .radio{border-color:var(--ink)}
+  .opt-row.on .radio::after{content:"";width:8px;height:8px;border-radius:50%;background:var(--ink)}
+  .opt-main{flex:1;min-width:0}
+  .opt-name{font-size:13px;font-weight:550;letter-spacing:-.006em}
+  .opt-sub{font-size:11.5px;color:var(--ink-3);margin-top:1px}
+  .opt-meta{font-size:11.5px;color:var(--ink-4);white-space:nowrap;font-variant-numeric:tabular-nums}
+  .toggle{width:34px;height:20px;border-radius:999px;background:#DDDAD2;position:relative;flex:none;transition:background .15s}
+  .toggle::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .15s}
+  .toggle.on{background:var(--ink)}
+  .toggle.on::after{transform:translateX(14px)}
+  .divider{height:1px;background:var(--line-soft);margin:10px 0}
+  .note{
+    display:flex;gap:8px;align-items:flex-start;margin-top:12px;padding:10px 11px;border-radius:10px;
+    background:#FAF9F6;border:1px solid var(--line-soft);font-size:11.75px;line-height:1.5;color:var(--ink-2);
+  }
+  .note .ic{color:var(--ink-3);margin-top:1px}
+  .note.rose{background:#FDF8FA;border-color:#F6E7EE}
+  .note.rose .ic{color:var(--rose)}
+  .save-row{display:flex;align-items:center;gap:8px;margin-top:16px}
+  .save-row .hint{font-size:11.5px;color:var(--ink-4);margin-left:auto}
+  .keys-display{
+    display:flex;align-items:center;gap:6px;flex-wrap:wrap;height:40px;padding:0 10px;border:1px solid var(--line);
+    border-radius:10px;background:#FCFCFB;font-size:12px;color:var(--ink-3);
+  }
+  .keys-display .sep{color:var(--ink-4);font-size:11px}
+  .toast{
+    position:absolute;left:50%;bottom:22px;transform:translate(-50%,14px);opacity:0;pointer-events:none;
+    background:var(--ink);color:#fff;font-size:12.5px;font-weight:500;padding:8px 13px;border-radius:999px;
+    box-shadow:0 12px 24px -12px rgba(0,0,0,.45);transition:opacity .18s,transform .18s;display:flex;align-items:center;gap:7px;
+  }
+  .toast.show{opacity:1;transform:translate(-50%,0)}
+
+  @media (prefers-reduced-motion:reduce){
+    *{animation:none!important;transition:none!important}
+  }
+</style>
+</head>
+<body>
+
+<!-- icon sprite (Lucide-style, drawn inline so the mock is self-contained) -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-wave" viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2.5a2.75 2.75 0 0 0-2.75 2.75v6.5a2.75 2.75 0 0 0 5.5 0v-6.5A2.75 2.75 0 0 0 12 2.5Z"/><path d="M18.5 10.5v1.25a6.5 6.5 0 0 1-13 0V10.5"/><path d="M12 18.25V21.5"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3 1.75"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6.5h8.5M17.5 6.5H20M4 12h1.5M10.5 12H20M4 17.5h8.5M17.5 17.5H20"/><circle cx="15" cy="6.5" r="2.25"/><circle cx="8" cy="12" r="2.25"/><circle cx="15" cy="17.5" r="2.25"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3.5 8 4.25-8 4.25-8-4.25L12 3.5Z"/><path d="m4.5 12.25 7.5 4 7.5-4"/><path d="m4.5 16.25 7.5 4 7.5-4"/></symbol>
+  <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="5.5" width="19" height="13" rx="2.6"/><path d="M6.25 9.5h0M10 9.5h0M14 9.5h0M17.75 9.5h0M6.25 12.75h0M17.75 12.75h0M9 15.5h6"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol>
+  <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5.5M6.5 11 12 5.5 17.5 11"/></symbol>
+  <symbol id="i-chev-down" viewBox="0 0 24 24"><path d="m6.5 9.5 5.5 5.5 5.5-5.5"/></symbol>
+  <symbol id="i-chev-right" viewBox="0 0 24 24"><path d="m9.5 6.5 5.5 5.5-5.5 5.5"/></symbol>
+  <symbol id="i-kebab" viewBox="0 0 24 24"><circle cx="12" cy="5.5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="18.5" r="1.6"/></symbol>
+  <symbol id="i-type" viewBox="0 0 24 24"><path d="M4.5 7.5V5h15v2.5M12 5v14M8.5 19h7"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12.5h3.5l2.5-7 4.25 13 2.5-6h5.25"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.4 4 5.5 4 9s-1.4 6.6-4 9c-2.6-2.4-4-5.5-4-9s1.4-6.6 4-9Z"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.25M12 7.6h0"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.75 4.5 4.5L19 7.25"/></symbol>
+  <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.6"/><path d="M9.25 4.5v15"/></symbol>
+  <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h13.5M13 6.5l5.5 5.5-5.5 5.5"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/></symbol>
+</svg>
+
+<div class="stage">
+  <div class="sheet">
+    <!-- ══════════ SIDEBAR ══════════ -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo"><svg><use href="#i-wave"/></svg></div>
+        <div class="wordmark">grim</div>
+        <span class="tag">local</span>
+        <button class="icon-btn" title="Collapse sidebar"><svg class="ic sm"><use href="#i-panel"/></svg></button>
+      </div>
+
+      <div class="side-scroll">
+        <div class="side-label">Workspace</div>
+        <nav class="nav">
+          <button class="nav-item active" data-view="dictation"><svg class="ic"><use href="#i-mic"/></svg>Dictation</button>
+          <button class="nav-item" data-view="history"><svg class="ic"><use href="#i-clock"/></svg>History</button>
+          <button class="nav-item" data-view="settings"><svg class="ic"><use href="#i-sliders"/></svg>Settings</button>
+        </nav>
+
+        <div class="side-label">Models</div>
+        <nav class="nav" id="model-list">
+          <button class="nav-item model-item" data-model="tiny">
+            <span class="dot"></span><span class="mono">tiny-q5_1</span><span class="right">31 MB</span>
+          </button>
+          <button class="nav-item model-item active" data-model="base">
+            <span class="dot"></span><span class="mono">base-q5_1</span><span class="right">57 MB</span>
+          </button>
+          <button class="nav-item model-item" data-model="small">
+            <span class="dot"></span><span class="mono">small-q5_1</span><span class="right">181 MB</span>
+          </button>
+        </nav>
+
+        <div class="side-label">Support</div>
+        <nav class="nav">
+          <button class="nav-item" id="shortcut-link"><svg class="ic"><use href="#i-keyboard"/></svg>Shortcuts</button>
+          <button class="nav-item" id="about-item"><svg class="ic"><use href="#i-info"/></svg>About grim<span class="right">v0.1</span></button>
+        </nav>
+      </div>
+
+      <div class="side-foot">
+        <div class="status"><span class="dot" id="status-dot"></span><span id="status-text">Ready</span><span class="ver">v0.1.0</span></div>
+        <div class="status-sub">Hotkey <b id="status-key">Copilot key</b> · <b id="status-mode">push to talk</b></div>
+      </div>
+    </aside>
+
+    <!-- ══════════ MAIN ══════════ -->
+    <div class="main">
+      <div class="main-scroll">
+
+        <!-- ───── Dictation ───── -->
+        <section class="view active" id="view-dictation">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">Dictation</h1>
+              <p class="page-sub">Speak anywhere — English or Hindi. grim types it into the app you're in.</p>
+            </div>
+            <div class="head-tools">
+              <label class="search">
+                <svg class="ic sm"><use href="#i-search"/></svg>
+                <input id="search-dictation" type="text" placeholder="Search dictations" autocomplete="off">
+                <span class="kbd">Ctrl K</span>
+              </label>
+              <button class="btn btn-secondary" data-view="settings"><svg class="ic sm"><use href="#i-keyboard"/></svg>Shortcut settings</button>
+              <button class="btn btn-primary" id="start-btn"><svg class="ic sm"><use href="#i-mic"/></svg><span>Start dictation</span></button>
+            </div>
+          </div>
+
+          <div class="hero-grid">
+            <!-- hero console -->
+            <div class="card hero">
+              <div class="hero-hint" id="hero-hint">
+                Hold <span class="keycap">Shift</span><span class="keycap">Win</span><span class="keycap">F23</span> to dictate
+              </div>
+              <div class="hero-sub" id="hero-sub">The Copilot key — <em>or any key you like</em> in Shortcut settings. Nothing leaves this machine.</div>
+
+              <div class="pill" id="pill" role="group" aria-label="Dictation controls">
+                <button class="pill-btn dark" id="cancel-btn" title="Cancel (Esc)" disabled><svg class="ic sm"><use href="#i-x"/></svg></button>
+                <div class="bars" id="bars" aria-hidden="true"></div>
+                <button class="pill-btn light" id="stop-btn" title="Start / stop" disabled><svg class="ic sm"><use href="#i-arrow-up"/></svg></button>
+              </div>
+
+              <div class="quote" id="quote">
+                <span class="quote-label" id="quote-label">Last dictation</span>
+                <span id="quote-text">“Hey team, quick update — the launch is moving to Thursday so we have time for QA.”</span>
+              </div>
+
+              <div class="chips" id="lang-chips">
+                <span class="label">Language</span>
+                <button class="chip active" data-lang="auto">Auto-detect</button>
+                <button class="chip" data-lang="en">English</button>
+                <button class="chip" data-lang="hi"><span class="dev">हिन्दी</span></button>
+                <span class="vr"></span>
+                <button class="chip soft chip-select" id="output-chip" title="Output method">
+                  <svg class="ic xs"><use href="#i-arrow-right"/></svg>Paste at cursor<svg class="ic xs caret"><use href="#i-chev-down"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <!-- stats -->
+            <div class="stats">
+              <div class="card stat">
+                <div class="stat-top"><span class="stat-ic"><svg class="ic sm"><use href="#i-type"/></svg></span><span class="stat-label">Words dictated</span></div>
+                <div class="stat-bottom"><span class="stat-value tnum" id="stat-words">4,218</span><span class="delta" id="stat-words-delta"><svg class="ic xs" style="stroke-width:2.2"><use href="#i-arrow-up"/></svg>12%</span><span class="stat-sub">this week</span></div>
+              </div>
+              <div class="card stat">
+                <div class="stat-top"><span class="stat-ic"><svg class="ic sm"><use href="#i-clock"/></svg></span><span class="stat-label">Time saved</span></div>
+                <div class="stat-bottom"><span class="stat-value tnum">1h 52m</span><span class="delta"><svg class="ic xs" style="stroke-width:2.2"><use href="#i-arrow-up"/></svg>8%</span><span class="stat-sub">vs. typing</span></div>
+              </div>
+              <div class="card stat">
+                <div class="stat-top"><span class="stat-ic"><svg class="ic sm"><use href="#i-activity"/></svg></span><span class="stat-label">Average response</span></div>
+                <div class="stat-bottom"><span class="stat-value tnum">1.4 s</span><span class="delta"><svg class="ic xs" style="stroke-width:2.2;transform:rotate(180deg)"><use href="#i-arrow-up"/></svg>0.3 s</span><span class="stat-sub">per clip · base</span></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- recent dictations -->
+          <div class="card list-card">
+            <div class="list-head">
+              <span class="list-title">Recent dictations</span>
+              <span class="count-pill" id="today-count">24 today</span>
+              <button class="list-more" data-view="history">View all<svg class="ic xs"><use href="#i-chev-right"/></svg></button>
+            </div>
+            <div class="rows" id="recent-rows"></div>
+            <div class="empty" id="recent-empty">No dictations match your search.</div>
+          </div>
+        </section>
+
+        <!-- ───── History ───── -->
+        <section class="view" id="view-history">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">History</h1>
+              <p class="page-sub">Every dictation stays on this machine. Search it, replay it, copy it.</p>
+            </div>
+            <div class="head-tools">
+              <label class="search">
+                <svg class="ic sm"><use href="#i-search"/></svg>
+                <input id="search-history" type="text" placeholder="Search history" autocomplete="off">
+                <span class="kbd">Ctrl K</span>
+              </label>
+              <button class="btn btn-secondary" id="clear-history"><svg class="ic sm"><use href="#i-x"/></svg>Clear history</button>
+            </div>
+          </div>
+          <div class="card list-card history-card" style="margin-top:0">
+            <div class="rows" id="history-rows"></div>
+            <div class="empty" id="history-empty">No dictations match your search.</div>
+          </div>
+        </section>
+
+        <!-- ───── Settings ───── -->
+        <section class="view" id="view-settings">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">Settings</h1>
+              <p class="page-sub">Everything is stored in <code style="font-size:12px;background:var(--fill);padding:1px 5px;border-radius:5px">grim.toml</code> next to the app.</p>
+            </div>
+            <div class="head-tools">
+              <button class="btn btn-secondary" id="reset-settings">Reset</button>
+              <button class="btn btn-primary" id="save-settings"><svg class="ic sm"><use href="#i-check"/></svg>Save changes</button>
+            </div>
+          </div>
+
+          <div class="settings-grid">
+            <div class="settings-col">
+              <!-- Shortcut -->
+              <div class="card set-card">
+                <div class="set-head">
+                  <span class="set-ic"><svg class="ic sm"><use href="#i-keyboard"/></svg></span>
+                  <div><div class="set-title">Shortcut</div><div class="set-desc">The key that starts dictation. Works in every app without stealing focus.</div></div>
+                </div>
+                <div class="field">
+                  <p class="field-label">Trigger</p>
+                  <div class="chips" id="triggers" style="justify-content:flex-start;margin-top:0">
+                    <button class="chip active" data-trigger="copilot">Copilot key</button>
+                    <button class="chip" data-trigger="right_ctrl">Right Ctrl</button>
+                    <button class="chip" data-trigger="capslock">Caps Lock</button>
+                    <button class="chip" data-trigger="f24">F24</button>
+                    <button class="chip" data-trigger="custom">Custom combo…</button>
+                  </div>
+                  <div class="keys-display" id="keys-display" style="margin-top:10px">
+                    <span class="keycap">Shift</span><span class="sep">+</span><span class="keycap">Win</span><span class="sep">+</span><span class="keycap">F23</span>
+                    <span style="margin-left:6px">Left Shift + Left Win + F23</span>
+                  </div>
+                  <div class="note"><svg class="ic sm"><use href="#i-info"/></svg><span>Only the trigger key is swallowed. Win and Shift keep working for everything else, and the Copilot key never opens Copilot.</span></div>
+                </div>
+                <div class="field">
+                  <p class="field-label">Mode</p>
+                  <div class="seg" id="mode-seg">
+                    <button class="on" data-mode="push_to_talk">Push to talk</button>
+                    <button data-mode="toggle">Toggle</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Output -->
+              <div class="card set-card">
+                <div class="set-head">
+                  <span class="set-ic"><svg class="ic sm"><use href="#i-type"/></svg></span>
+                  <div><div class="set-title">Output</div><div class="set-desc">How the text lands at your cursor.</div></div>
+                </div>
+                <div class="field">
+                  <p class="field-label">Method</p>
+                  <div class="seg" id="output-seg">
+                    <button class="on" data-output="paste">Paste at cursor</button>
+                    <button data-output="type">Type keystrokes</button>
+                  </div>
+                </div>
+                <div class="divider"></div>
+                <button class="opt-row on" id="opt-restore" style="padding-left:2px;padding-right:2px">
+                  <div class="opt-main"><div class="opt-name">Restore clipboard after paste</div><div class="opt-sub">Puts your previous clipboard text back ~200 ms after pasting.</div></div>
+                  <span class="toggle on"></span>
+                </button>
+              </div>
+
+              <!-- Language -->
+              <div class="card set-card">
+                <div class="set-head">
+                  <span class="set-ic"><svg class="ic sm"><use href="#i-globe"/></svg></span>
+                  <div><div class="set-title">Language</div><div class="set-desc">Whisper picks the language per clip when set to auto, so you can mix English and Hindi freely.</div></div>
+                </div>
+                <div class="field">
+                  <div class="seg" id="lang-seg">
+                    <button class="on" data-lang="auto">Auto-detect</button>
+                    <button data-lang="en">English</button>
+                    <button data-lang="hi"><span class="dev">हिन्दी</span></button>
+                  </div>
+                  <div class="note rose"><svg class="ic sm"><use href="#i-info"/></svg><span>Hindi is written in Devanagari by default. For romanized Hinglish, pin <b style="font-weight:550">हिन्दी</b> and add the Latin-script prompt from the README.</span></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-col">
+              <!-- Model -->
+              <div class="card set-card">
+                <div class="set-head">
+                  <span class="set-ic"><svg class="ic sm"><use href="#i-layers"/></svg></span>
+                  <div><div class="set-title">Model</div><div class="set-desc">Multilingual whisper, local only.</div></div>
+                </div>
+                <div id="settings-models">
+                  <button class="opt-row" data-model="tiny">
+                    <span class="radio"></span>
+                    <div class="opt-main"><div class="opt-name">tiny-q5_1</div><div class="opt-sub">Fastest · weak Hindi · ~188 MB RAM</div></div>
+                    <span class="opt-meta">31 MB</span>
+                  </button>
+                  <button class="opt-row on" data-model="base">
+                    <span class="radio"></span>
+                    <div class="opt-main"><div class="opt-name">base-q5_1</div><div class="opt-sub">Balanced English, passable Hindi · ~260 MB RAM</div></div>
+                    <span class="opt-meta">57 MB</span>
+                  </button>
+                  <button class="opt-row" data-model="small">
+                    <span class="radio"></span>
+                    <div class="opt-main"><div class="opt-name">small-q5_1</div><div class="opt-sub">Best Hindi &amp; Hinglish · ~4× slower here · ~499 MB RAM</div></div>
+                    <span class="opt-meta">181 MB</span>
+                  </button>
+                </div>
+                <div class="divider"></div>
+                <button class="opt-row" id="opt-unload" style="padding-left:2px;padding-right:2px">
+                  <div class="opt-main"><div class="opt-name">Unload when idle</div><div class="opt-sub">Free the model after 10 minutes without dictation. First press is then ~0.2 s slower.</div></div>
+                  <span class="toggle"></span>
+                </button>
+              </div>
+
+              <!-- Audio -->
+              <div class="card set-card">
+                <div class="set-head">
+                  <span class="set-ic"><svg class="ic sm"><use href="#i-mic"/></svg></span>
+                  <div><div class="set-title">Audio</div><div class="set-desc">Captured lazily, only while you hold the key.</div></div>
+                </div>
+                <div class="opt-row on" style="padding-left:2px;padding-right:2px">
+                  <div class="opt-main"><div class="opt-name">System default microphone</div><div class="opt-sub">Microphone Array (AMD Audio Device)</div></div>
+                  <svg class="ic sm" style="color:var(--ink-3)"><use href="#i-chev-down"/></svg>
+                </div>
+                <div class="divider"></div>
+                <button class="opt-row" id="opt-wav" style="padding-left:2px;padding-right:2px">
+                  <div class="opt-main"><div class="opt-name">Dump WAV clips</div><div class="opt-sub">Save every recording to <code style="font-size:11px;background:var(--fill);padding:0 4px;border-radius:4px">clips/</code> for regression tests.</div></div>
+                  <span class="toggle"></span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+      </div>
+    </div>
+
+    <div class="toast" id="toast"><svg class="ic xs" style="stroke-width:2.4"><use href="#i-check"/></svg><span id="toast-text">Saved — mock only</span></div>
+  </div>
+</div>
+<script>
+(() => {
+  "use strict";
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+
+  /* ---------------- state ---------------- */
+  const SAMPLE = "Hey team, quick update — the launch is moving to Thursday so we have time for QA.";
+  const state = {
+    recording: false,
+    cancelled: false,
+    view: "dictation",
+    lang: "auto",
+    model: "base",
+    trigger: "copilot",
+    mode: "push_to_talk",
+    output: "paste",
+    recent: [
+      { text: SAMPLE, app: "Slack", dur: "0:18", lang: "en", when: "2m ago", day: "Today" },
+      { text: "Remind me to send the revised proposal to Lily before Friday noon.", app: "Reminders", dur: "0:07", lang: "en", when: "24m ago", day: "Today" },
+      { text: "Meeting notes: agreed on the new onboarding flow, Ava owns the copy review.", app: "Notion", dur: "1:42", lang: "en", when: "1h ago", day: "Today" },
+      { text: "Kal shaam 7 baje ke baad call karna, mujhe office se nikalne mein time lagega.", app: "Messages", dur: "0:09", lang: "hi", when: "3h ago", day: "Today" },
+      { text: "Draft a reply to Arjun: the invoice went out this morning and should arrive by Monday.", app: "Gmail", dur: "0:12", lang: "en", when: "Yesterday", day: "Yesterday" },
+      { text: "Chalo ab isko simple words mein likhte hain, phir review karte hain.", app: "VS Code", dur: "0:06", lang: "hi", when: "Yesterday", day: "Yesterday" },
+      { text: "Standup notes — shipped the hotkey hook, model loads lazily, 260 MB peak.", app: "Notion", dur: "0:22", lang: "en", when: "Yesterday", day: "Yesterday" },
+    ],
+    words: 4218,
+  };
+  const TRIGGERS = {
+    copilot:    { name: "Copilot key", keys: ["Shift", "Win", "F23"], text: "Left Shift + Left Win + F23" },
+    right_ctrl: { name: "Right Ctrl",  keys: ["Right Ctrl"],          text: "Right Ctrl" },
+    capslock:   { name: "Caps Lock",   keys: ["Caps Lock"],           text: "Caps Lock" },
+    f24:        { name: "F24",         keys: ["F24"],                 text: "F24" },
+    custom:     { name: "Custom combo",keys: ["Ctrl", "Alt", "Space"],text: "Ctrl + Alt + Space" },
+  };
+  const MODELS = {
+    tiny:  { name: "tiny-q5_1",  file: "models/ggml-tiny-q5_1.bin",  size: "31 MB",  ram: "~188 MB" },
+    base:  { name: "base-q5_1",  file: "models/ggml-base-q5_1.bin",  size: "57 MB",  ram: "~260 MB" },
+    small: { name: "small-q5_1", file: "models/ggml-small-q5_1.bin", size: "181 MB", ram: "~499 MB" },
+  };
+  const LANG_LABEL = { en: "English", hi: "हिन्दी", auto: "Auto" };
+
+  /* ---------------- waveform bars ---------------- */
+  const barsEl = $("#bars");
+  const H = [8, 14, 10, 22, 16, 26, 12, 20, 28, 18, 10, 24, 14, 28, 20, 10, 22, 26, 12, 18, 28, 14, 8];
+  const bars = H.map((h, i) => {
+    const b = document.createElement("i");
+    b.style.setProperty("--h", h);
+    b.style.setProperty("--d", (i * 83) % 700);
+    barsEl.appendChild(b);
+    return b;
+  });
+
+  /* ---------------- toasts ---------------- */
+  let toastTimer;
+  function toast(msg) {
+    const t = $("#toast");
+    $("#toast-text").textContent = msg;
+    t.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove("show"), 1900);
+  }
+
+  /* ---------------- views ---------------- */
+  function setView(name) {
+    state.view = name;
+    $$(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + name));
+    $$(".nav-item[data-view]").forEach(n => n.classList.toggle("active", n.dataset.view === name));
+    $(".main-scroll").scrollTop = 0;
+  }
+  $$("[data-view]").forEach(el => el.addEventListener("click", () => setView(el.dataset.view)));
+  $("#shortcut-link").addEventListener("click", () => setView("settings"));
+
+  /* ---------------- list rendering ---------------- */
+  function langHtml(l) {
+    if (l === "hi") return '<span class="lang hi">हिन्दी</span>';
+    if (l === "en") return '<span class="lang en">English</span>';
+    return '<span class="lang">Auto</span>';
+  }
+  function rowHtml(d, withDay) {
+    return `<button class="row" data-text="${escapeAttr(d.text)}" data-app="${d.app}" title="Click to copy">
+      <span class="row-ic"><svg class="ic sm"><use href="#i-mic"/></svg></span>
+      <span class="row-main">
+        <span class="row-text">${escapeHtml(d.text)}</span>
+        <span class="row-meta">${escapeHtml(d.app)}<span class="sep">·</span>${d.dur}<span class="sep">·</span>${langHtml(d.lang)}</span>
+      </span>
+      <span class="row-time">${d.when}</span>
+      <span class="kebab" title="More"><svg class="ic sm fill"><use href="#i-kebab"/></svg></span>
+    </button>`;
+  }
+  function renderLists() {
+    // recent (top 4)
+    $("#recent-rows").innerHTML = state.recent.slice(0, 4).map(d => rowHtml(d, false)).join("");
+    // history grouped by day
+    let html = "";
+    let lastDay = null;
+    state.recent.forEach(d => {
+      if (d.day !== lastDay) { html += `<div class="day-label">${d.day}</div>`; lastDay = d.day; }
+      html += rowHtml(d, true);
+    });
+    $("#history-rows").innerHTML = html;
+    $("#today-count").textContent = state.recent.filter(d => d.day === "Today").length + 20 + " today";
+    bindRowClicks();
+    applySearch();
+  }
+  function bindRowClicks() {
+    $$(".row").forEach(r => {
+      r.onclick = (e) => {
+        if (e.target.closest(".kebab")) { toast("More actions — mock"); return; }
+        toast("Copied to clipboard (mock)");
+      };
+    });
+  }
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  function escapeHtml(s) { return esc(s); }
+  function escapeAttr(s) { return esc(s); }
+
+  /* ---------------- search ---------------- */
+  function applySearch() {
+    const qd = $("#search-dictation").value.trim().toLowerCase();
+    const qh = $("#search-history").value.trim().toLowerCase();
+    filterRows($("#recent-rows"), qd, $("#recent-empty"));
+    filterRows($("#history-rows"), qh, $("#history-empty"), true);
+  }
+  function filterRows(container, q, emptyEl, history = false) {
+    let visible = 0;
+    $$(".row", container).forEach(r => {
+      const hit = !q || (r.dataset.text + " " + r.dataset.app).toLowerCase().includes(q);
+      r.style.display = hit ? "" : "none";
+      if (hit) visible++;
+    });
+    if (history) {
+      // hide day labels whose rows are all hidden
+      $$(".day-label", container).forEach(label => {
+        let n = label.nextElementSibling, any = false;
+        while (n && n.classList.contains("row")) {
+          if (n.style.display !== "none") { any = true; break; }
+          n = n.nextElementSibling;
+        }
+        label.style.display = any ? "" : "none";
+      });
+    }
+    if (emptyEl) emptyEl.style.display = visible === 0 ? "block" : "none";
+  }
+  $("#search-dictation").addEventListener("input", applySearch);
+  $("#search-history").addEventListener("input", applySearch);
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      const target = state.view === "history" ? $("#search-history") : $("#search-dictation");
+      if (state.view === "settings") return;
+      target.focus(); target.select();
+    }
+    if (e.key === "Escape" && state.recording) cancelRec();
+  });
+
+  /* ---------------- recording simulation ---------------- */
+  const pill = $("#pill"), quote = $("#quote"), quoteText = $("#quote-text"), quoteLabel = $("#quote-label");
+  const startBtn = $("#start-btn"), stopBtn = $("#stop-btn"), cancelBtn = $("#cancel-btn");
+  let typeTimer = null, startedAt = 0;
+
+  function setStatus(listening) {
+    const dot = $("#status-dot"), txt = $("#status-text");
+    dot.style.background = listening ? "#C2410C" : "#2E9D63";
+    dot.style.boxShadow = listening ? "0 0 0 3px rgba(194,65,12,.15)" : "0 0 0 3px rgba(46,157,99,.14)";
+    txt.textContent = listening ? "Listening…" : "Ready";
+  }
+
+  function startRec() {
+    if (state.recording) return;
+    state.recording = true; state.cancelled = false;
+    startedAt = Date.now();
+    pill.classList.add("recording");
+    stopBtn.disabled = false; cancelBtn.disabled = false;
+    stopBtn.innerHTML = '<svg class="ic sm"><use href="#i-stop"/></svg>';
+    cancelBtn.innerHTML = '<svg class="ic sm"><use href="#i-x"/></svg>';
+    startBtn.classList.add("rec"); startBtn.innerHTML = '<svg class="ic sm"><use href="#i-stop"/></svg><span>Stop dictation</span>';
+    setStatus(true);
+    quote.classList.add("live");
+    quoteLabel.textContent = "Listening — English + हिन्दी";
+    const words = SAMPLE.split(" ");
+    let i = 0;
+    quoteText.innerHTML = '<span class="caret"></span>';
+    clearInterval(typeTimer);
+    typeTimer = setInterval(() => {
+      if (!state.recording) return;
+      i++;
+      quoteText.innerHTML = escapeHtml(words.slice(0, i).join(" ")) + '<span class="caret"></span>';
+      if (i >= words.length) { clearInterval(typeTimer); stopRec(); }
+    }, 150);
+  }
+
+  function resetUI() {
+    state.recording = false;
+    clearInterval(typeTimer);
+    pill.classList.remove("recording");
+    stopBtn.disabled = true; cancelBtn.disabled = true;
+    stopBtn.innerHTML = '<svg class="ic sm"><use href="#i-arrow-up"/></svg>';
+    cancelBtn.innerHTML = '<svg class="ic sm"><use href="#i-x"/></svg>';
+    startBtn.classList.remove("rec");
+    startBtn.innerHTML = '<svg class="ic sm"><use href="#i-mic"/></svg><span>Start dictation</span>';
+    setStatus(false);
+    quote.classList.remove("live");
+  }
+
+  function cancelRec() {
+    if (!state.recording) return;
+    state.cancelled = true;
+    resetUI();
+    quoteLabel.textContent = "Last dictation";
+    quoteText.innerHTML = `“${escapeHtml(state.recent[0].text)}”`;
+    toast("Cancelled — nothing was pasted");
+  }
+
+  function fmtDur(ms) {
+    const s = Math.max(1, Math.round(ms / 1000));
+    return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+  }
+
+  function stopRec() {
+    if (!state.recording) return;
+    const ms = Date.now() - startedAt;
+    resetUI();
+    // add to list
+    const entry = { text: SAMPLE, app: "Slack", dur: fmtDur(ms), lang: state.lang === "auto" ? "en" : state.lang, when: "just now", day: "Today" };
+    state.recent.unshift(entry);
+    state.words += SAMPLE.split(/\s+/).length;
+    $("#stat-words").textContent = state.words.toLocaleString("en-US");
+    quoteLabel.textContent = "Last dictation";
+    quoteText.innerHTML = `“${escapeHtml(SAMPLE)}”`;
+    renderLists();
+    toast("Pasted at cursor — 18 words");
+  }
+
+  startBtn.addEventListener("click", () => { state.recording ? stopRec() : startRec(); });
+  stopBtn.addEventListener("click", stopRec);
+  cancelBtn.addEventListener("click", cancelRec);
+
+  /* ---------------- language chips (hero + settings stay in sync) ---------------- */
+  function setLang(l) {
+    state.lang = l;
+    $$("#lang-chips .chip[data-lang]").forEach(c => c.classList.toggle("active", c.dataset.lang === l));
+    $$("#lang-seg button").forEach(b => b.classList.toggle("on", b.dataset.lang === l));
+  }
+  $$("#lang-chips .chip[data-lang]").forEach(c => c.addEventListener("click", () => setLang(c.dataset.lang)));
+  $$("#lang-seg button").forEach(b => b.addEventListener("click", () => setLang(b.dataset.lang)));
+
+  /* ---------------- model selection (sidebar + settings) ---------------- */
+  function setModel(m) {
+    state.model = m;
+    $$("#model-list .model-item").forEach(n => n.classList.toggle("active", n.dataset.model === m));
+    $$("#settings-models .opt-row").forEach(n => n.classList.toggle("on", n.dataset.model === m));
+  }
+  $$("#model-list .model-item").forEach(n => n.addEventListener("click", () => setModel(n.dataset.model)));
+  $$("#settings-models .opt-row").forEach(n => n.addEventListener("click", () => setModel(n.dataset.model)));
+
+  /* ---------------- settings controls ---------------- */
+  function setTrigger(t) {
+    state.trigger = t;
+    $$("#triggers .chip").forEach(c => c.classList.toggle("active", c.dataset.trigger === t));
+    const info = TRIGGERS[t];
+    $("#keys-display").innerHTML =
+      info.keys.map(k => `<span class="keycap${k.length > 4 ? " wide" : ""}">${k}</span>`).join('<span class="sep">+</span>') +
+      `<span style="margin-left:6px">${info.text}</span>`;
+    $("#status-key").textContent = info.name;
+  }
+  $$("#triggers .chip").forEach(c => c.addEventListener("click", () => setTrigger(c.dataset.trigger)));
+
+  $$("#mode-seg button").forEach(b => b.addEventListener("click", () => {
+    state.mode = b.dataset.mode;
+    $$("#mode-seg button").forEach(x => x.classList.toggle("on", x === b));
+    $("#status-mode").textContent = state.mode === "toggle" ? "toggle" : "push to talk";
+    $("#hero-hint").innerHTML = state.mode === "toggle"
+      ? `Press <span class="keycap">Shift</span><span class="keycap">Win</span><span class="keycap">F23</span> to start &amp; stop`
+      : `Hold <span class="keycap">Shift</span><span class="keycap">Win</span><span class="keycap">F23</span> to dictate`;
+  }));
+
+  $$("#output-seg button").forEach(b => b.addEventListener("click", () => {
+    state.output = b.dataset.output;
+    $$("#output-seg button").forEach(x => x.classList.toggle("on", x === b));
+    $("#output-chip").innerHTML = `<svg class="ic xs"><use href="#i-arrow-right"/></svg>${state.output === "type" ? "Type at cursor" : "Paste at cursor"}<svg class="ic xs caret"><use href="#i-chev-down"/></svg>`;
+  }));
+
+  function bindToggle(rowId) {
+    const row = $(rowId);
+    row.addEventListener("click", () => {
+      const t = $(".toggle", row);
+      t.classList.toggle("on");
+      row.classList.toggle("on", t.classList.contains("on"));
+    });
+  }
+  bindToggle("#opt-restore");
+  bindToggle("#opt-unload");
+  bindToggle("#opt-wav");
+
+  $("#save-settings").addEventListener("click", () => {
+    const m = MODELS[state.model], t = TRIGGERS[state.trigger];
+    toast(`Saved — ${t.name} · ${m.name} · ${state.mode === "toggle" ? "Toggle" : "Push to talk"} (mock)`);
+  });
+  $("#reset-settings").addEventListener("click", () => {
+    setTrigger("copilot");
+    $$("#mode-seg button").forEach(x => x.classList.toggle("on", x.dataset.mode === "push_to_talk"));
+    $("#status-mode").textContent = "push to talk";
+    $("#hero-hint").innerHTML = 'Hold <span class="keycap">Shift</span><span class="keycap">Win</span><span class="keycap">F23</span> to dictate';
+    setModel("base"); setLang("auto");
+    $$("#output-seg button").forEach(x => x.classList.toggle("on", x.dataset.output === "paste"));
+    $("#output-chip").innerHTML = '<svg class="ic xs"><use href="#i-arrow-right"/></svg>Paste at cursor<svg class="ic xs caret"><use href="#i-chev-down"/></svg>';
+    toast("Reset to defaults");
+  });
+
+  $("#clear-history").addEventListener("click", () => {
+    state.recent = []; renderLists(); toast("History cleared (mock)");
+  });
+  $("#about-item").addEventListener("click", () => toast("grim v0.1.0 — local dictation · whisper.cpp · Rust"));
+  $("#output-chip").addEventListener("click", () => toast("Output method is set in Settings → Output"));
+
+  /* ---------------- fit the fixed-size sheet to narrow viewports ---------------- */
+  function fitSheet() {
+    const sheet = $(".sheet");
+    const s = Math.min(1, (window.innerWidth - 24) / 1384);
+    sheet.style.zoom = s;
+    $(".stage").style.padding = s < 1 ? "12px 0 24px" : "";
+  }
+  window.addEventListener("resize", fitSheet);
+  fitSheet();
+
+  /* ---------------- boot ---------------- */
+  renderLists();
+  // Deep links for screenshots: ?view=history|settings  ·  ?demo=recording
+  const params = new URLSearchParams(location.search);
+  const v = params.get("view");
+  if (v && ["dictation", "history", "settings"].includes(v)) setView(v);
+  if (params.get("demo") === "recording") setTimeout(startRec, 60);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+/target
+/models
+*.wav
+/testdata
+/grim.toml
+/yap.toml
+/history.jsonl
+/clips
+*.log
+
+/design/refs

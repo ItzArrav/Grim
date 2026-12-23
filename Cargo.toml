@@ -1,0 +1,51 @@
+[package]
+name = "grim"
+version = "0.2.0"
+edition = "2021"
+description = "Grim - low-memory local dictation for Windows (English + Hindi) powered by whisper.cpp"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+arboard = "3"
+cpal = "0.15.3"
+crossbeam-channel = "0.5"
+eframe = { version = "0.38.1", default-features = false, features = ["glow"] }
+hound = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tray-icon = "0.29"
+# Same version eframe uses; needed to mark the dashboard's winit event loop as "any thread"
+# (the dashboard lives on its own thread so the app costs nothing while it is closed).
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+whisper-rs = "0.16"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+# Embeds assets/grim.ico + version info into grim.exe (uses windres on the GNU toolchain).
+winresource = "0.1"
+
+# whisper-rs-sys only adds /utf-8 (an MSVC-only flag) on Windows, which breaks MinGW/GNU builds.
+# The vendored copy passes -finput-charset=UTF-8 to g++ instead. See vendor/whisper-rs-sys/build.rs.
+[patch.crates-io]
+whisper-rs-sys = { path = "vendor/whisper-rs-sys" }
+
+# Low-memory / low-CPU profile. Slow to compile once, fast and small forever.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
