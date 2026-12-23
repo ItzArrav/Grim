@@ -121,33 +121,16 @@ impl DashboardApp {
         .right()
             + 6.0;
 
-        let (lang_name, style) = hist::lang_label(&e.language);
-        match style {
-            1 => {
-                let f = f_semi(11.5);
-                let w = text_width(p, lang_name, &f) + 10.0;
-                let pill = Rect::from_min_size(Pos2::new(x, meta_y - 8.5), Vec2::new(w, 17.0));
-                p.rect_filled(pill, 5, BLUE_BG);
-                text(p, pill.center(), Align2::CENTER_CENTER, lang_name, f, BLUE);
-            }
-            2 => {
-                let f = f_semi(11.5);
-                let w = text_width(p, lang_name, &f) + 10.0;
-                let pill = Rect::from_min_size(Pos2::new(x, meta_y - 8.5), Vec2::new(w, 17.0));
-                p.rect_filled(pill, 5, ROSE_BG);
-                text(p, pill.center(), Align2::CENTER_CENTER, lang_name, f, ROSE);
-            }
-            _ => {
-                text(
-                    p,
-                    Pos2::new(x + 2.0, meta_y),
-                    Align2::LEFT_CENTER,
-                    lang_name,
-                    f_med(11.5),
-                    INK_3,
-                );
-            }
-        }
+        // Meta stays quiet text: no tinted pills for language, the words carry the meaning.
+        let (lang_name, _) = hist::lang_label(&e.language);
+        text(
+            p,
+            Pos2::new(x + 2.0, meta_y),
+            Align2::LEFT_CENTER,
+            lang_name,
+            f_med(11.5),
+            INK_3,
+        );
 
         // kebab glyph
         icons::draw(

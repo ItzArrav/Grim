@@ -19,7 +19,6 @@ const STAT_ROW_H: f32 = 96.0;
 const HERO_H_COMPACT: f32 = 330.0;
 
 struct StatCard {
-    icon: Icon,
     label: &'static str,
     value: String,
     delta: Option<(bool, bool, String)>,
@@ -280,23 +279,23 @@ impl DashboardApp {
         // quote block
         let lang = self.draft.model.language.trim().to_ascii_lowercase();
         let label = match &phase {
-            Phase::Idle => "LAST DICTATION".to_string(),
+            Phase::Idle => "Last dictation".to_string(),
             Phase::Recording { .. } => match lang.as_str() {
-                "en" => "LISTENING \u{2014} ENGLISH".to_string(),
-                "hi" => "LISTENING \u{2014} \u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}".to_string(),
-                _ => "LISTENING \u{2014} ENGLISH + \u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}".to_string(),
+                "en" => "Listening - English".to_string(),
+                "hi" => "Listening - \u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}".to_string(),
+                _ => "Listening - English + \u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}".to_string(),
             },
-            Phase::Transcribing { queued } if *queued > 1 => format!("TRANSCRIBING {queued} CLIPS"),
-            Phase::Transcribing { .. } => "TRANSCRIBING".to_string(),
+            Phase::Transcribing { queued } if *queued > 1 => format!("Transcribing {queued} clips"),
+            Phase::Transcribing { .. } => "Transcribing".to_string(),
         };
         tracked(
             &p,
             Pos2::new(cx, quote_top + 7.0),
             Align2::CENTER_CENTER,
             &label,
-            f_semi(10.5),
+            f_med(11.5),
             INK_4,
-            0.74,
+             0.0,
         );
         match &phase {
             Phase::Idle => {
@@ -453,7 +452,6 @@ impl DashboardApp {
         };
         let cards = [
             StatCard {
-                icon: Icon::Type,
                 label: "Words dictated",
                 value: hist::fmt_thousands(stats.words_week),
                 delta: stats
@@ -463,7 +461,6 @@ impl DashboardApp {
                 sub: "this week".to_string(),
             },
             StatCard {
-                icon: Icon::Clock,
                 label: "Time saved",
                 value: hist::fmt_duration_secs(stats.saved_secs_week),
                 delta: stats
@@ -473,7 +470,6 @@ impl DashboardApp {
                 sub: "vs. typing".to_string(),
             },
             StatCard {
-                icon: Icon::Activity,
                 label: "Average response",
                 value: stats
                     .avg_secs_30d
@@ -531,12 +527,15 @@ impl DashboardApp {
             INK,
             -0.17,
         );
-        let count_txt = format!("{today} today");
-        let cfont = f_semi(11.0);
-        let cw = text_width(&p, &count_txt, &cfont) + 16.0;
-        let cpill = Rect::from_min_size(Pos2::new(title.right() + 9.0, head_cy - 10.0), Vec2::new(cw, 20.0));
-        p.rect_filled(cpill, 10, FILL);
-        tracked(&p, cpill.center(), Align2::CENTER_CENTER, &count_txt, cfont, INK_2, 0.0);
+        // Quiet meta text instead of a count pill.
+        text(
+            &p,
+            Pos2::new(title.right() + 8.0, head_cy),
+            Align2::LEFT_CENTER,
+            &format!("{today} today"),
+            f_reg(12.0),
+            INK_4,
+        );
 
         // "View all >"
         let va_font = f_semi(12.0);
@@ -612,17 +611,15 @@ impl DashboardApp {
     /// One stat card. `row` = narrow horizontal layout (value, delta, sub on one line).
     fn draw_stat(&self, p: &Painter, r: Rect, c: &StatCard, row: bool) {
         card(p, r, R_CARD);
-        let well_c = Pos2::new(r.left() + 16.0 + 14.0, r.top() + 15.0 + 14.0);
-        p.circle_filled(well_c, 14.0, FILL);
-        icons::draw(p, c.icon, well_c, 15.0, INK_2, 1.6);
+        // Stat cards are numbers: a label, the figure, its change. No icon well.
         tracked(
             p,
-            Pos2::new(well_c.x + 14.0 + 9.0, well_c.y),
+            Pos2::new(r.left() + 16.0, r.top() + 15.0 + 14.0),
             Align2::LEFT_CENTER,
             c.label,
             f_med(12.5),
             INK_2,
-            -0.05,
+            0.0,
         );
 
         let value_font = f_disp(if row { 21.0 } else { 25.0 });

@@ -192,7 +192,10 @@ pub fn text(
     rect
 }
 
-/// Single-line text with extra letter spacing (negative for tight headings).
+/// Single-line text with extra letter spacing.
+///
+/// Tracking is a display-only luxury: small text is never tightened (readability first),
+/// and display text is capped at -0.02em so headings stay legible.
 pub fn tracked(
     p: &Painter,
     pos: Pos2,
@@ -202,6 +205,11 @@ pub fn tracked(
     color: Color32,
     tracking: f32,
 ) -> Rect {
+    let tracking = if font.size < 16.0 {
+        0.0
+    } else {
+        tracking.max(-0.02 * font.size)
+    };
     let mut job = LayoutJob::single_section(
         s.to_owned(),
         TextFormat {
@@ -725,24 +733,25 @@ pub fn search_box(ui: &mut Ui, rect: Rect, query: &mut String, placeholder: &str
         1.6,
     );
 
-    // Ctrl K hint (only when the box is wide enough to keep room for the text)
+    // Shortcut hint as two small keycaps (only when the box has room for the text)
     let show_kbd = rect.width() >= 220.0;
     let mut text_right = rect.right() - 6.0;
     if show_kbd {
-        let kbd =
-            Rect::from_center_size(Pos2::new(rect.right() - 9.0 - 19.0, rect.center().y), Vec2::new(38.0, 20.0));
-        p.rect_filled(kbd, 5, FILL);
-        p.rect_stroke(kbd, 5, Stroke::new(1.0, LINE), StrokeKind::Inside);
-        tracked(
-            &p,
-            kbd.center(),
-            Align2::CENTER_CENTER,
-            "Ctrl K",
-            f_semi(10.5),
-            INK_3,
-            -0.02,
-        );
-        text_right = kbd.left() - 6.0;
+        let kfont = f_med(10.5);
+        let cap = |p: &Painter, x_right: f32, label: &str| -> Rect {
+            let tw = text_width(p, label, &kfont);
+            let r = Rect::from_min_size(
+                Pos2::new(x_right - (tw + 12.0), rect.center().y - 10.0),
+                Vec2::new(tw + 12.0, 20.0),
+            );
+            p.rect_filled(r, 5, FILL);
+            p.rect_stroke(r, 5, Stroke::new(1.0, LINE), StrokeKind::Inside);
+            text(p, r.center(), Align2::CENTER_CENTER, label, kfont.clone(), INK_3);
+            r
+        };
+        let k = cap(&p, rect.right() - 9.0, "K");
+        let ctrl = cap(&p, k.left() - 3.0, "Ctrl");
+        text_right = ctrl.left() - 6.0;
     }
 
     // clicking any empty part of the box focuses the field

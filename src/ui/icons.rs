@@ -86,7 +86,9 @@ impl Pen<'_> {
 }
 
 /// Draws `icon` centred at `center` inside a `size x size` box.
-pub fn draw(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32, width: f32) {
+pub fn draw(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32, _width: f32) {
+    // One stroke across the whole app; callers only choose size and color.
+    let width = 1.6 * (size / 15.0).clamp(0.75, 1.35);
     let pen = Pen {
         p: painter,
         origin: center,

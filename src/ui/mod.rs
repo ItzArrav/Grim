@@ -54,8 +54,8 @@ pub const HEAD_MB: f32 = 22.0;
 pub const HERO_H: f32 = 368.0;
 pub const STATS_W: f32 = 264.0;
 pub const GAP: f32 = 14.0;
-pub const ROW_H: f32 = 59.0;
-pub const LIST_HEAD_H: f32 = 46.0;
+pub const ROW_H: f32 = 60.0;
+pub const LIST_HEAD_H: f32 = 48.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -582,7 +582,7 @@ impl DashboardApp {
 
         let nav_top;
         if !collapsed {
-            let wm = tracked(
+            tracked(
                 p,
                 Pos2::new(logo.right() + 9.0, logo.center().y),
                 Align2::LEFT_CENTER,
@@ -591,15 +591,6 @@ impl DashboardApp {
                 INK,
                 -0.7,
             );
-            let tag_font = f_semi(10.5);
-            let tw = text_width(p, "local", &tag_font);
-            let tag = Rect::from_min_size(
-                Pos2::new(wm.right() + 9.0, logo.center().y - 9.0),
-                Vec2::new(tw + 14.0, 18.0),
-            );
-            p.rect_filled(tag, 6, SHEET);
-            p.rect_stroke(tag, 6, Stroke::new(1.0, LINE_STRONG), StrokeKind::Inside);
-            text(p, tag.center(), Align2::CENTER_CENTER, "local", tag_font, INK_3);
 
             let cb = Rect::from_min_size(
                 Pos2::new(r.right() - 14.0 - 30.0, r.top() + 20.0),
@@ -1186,7 +1177,7 @@ impl DashboardApp {
         let logo = Rect::from_min_size(Pos2::new(lx, card.top() + 26.0), Vec2::splat(40.0));
         p.rect_filled(logo, 12, INK);
         icons::draw(p, Icon::Wave, logo.center(), 24.0, Color32::WHITE, 2.2);
-        let wm = tracked(
+        tracked(
             p,
             Pos2::new(logo.right() + 12.0, logo.center().y),
             Align2::LEFT_CENTER,
@@ -1195,15 +1186,6 @@ impl DashboardApp {
             INK,
             -0.9,
         );
-        let tag_font = f_semi(10.5);
-        let tw = text_width(p, "local", &tag_font);
-        let tag = Rect::from_min_size(
-            Pos2::new(wm.right() + 9.0, logo.center().y - 9.0),
-            Vec2::new(tw + 14.0, 18.0),
-        );
-        p.rect_filled(tag, 6, SHEET);
-        p.rect_stroke(tag, 6, Stroke::new(1.0, LINE_STRONG), StrokeKind::Inside);
-        text(p, tag.center(), Align2::CENTER_CENTER, "local", tag_font, INK_3);
         text(
             p,
             Pos2::new(card.right() - 28.0, logo.center().y),

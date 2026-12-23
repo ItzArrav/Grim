@@ -324,9 +324,9 @@ impl DashboardApp {
         let disk_right = ram_right - 88.0;
         let head_cy = table.top() + 17.0;
         let col_font = f_semi(10.5);
-        tracked(&p, Pos2::new(left + 18.0, head_cy), Align2::LEFT_CENTER, "MODEL", col_font.clone(), INK_4, 0.5);
-        tracked(&p, Pos2::new(disk_right, head_cy), Align2::RIGHT_CENTER, "DISK", col_font.clone(), INK_4, 0.5);
-        tracked(&p, Pos2::new(ram_right, head_cy), Align2::RIGHT_CENTER, "RAM", col_font, INK_4, 0.5);
+        tracked(&p, Pos2::new(left + 18.0, head_cy), Align2::LEFT_CENTER, "Model", col_font.clone(), INK_4, 0.0);
+        tracked(&p, Pos2::new(disk_right, head_cy), Align2::RIGHT_CENTER, "Disk", col_font.clone(), INK_4, 0.0);
+        tracked(&p, Pos2::new(ram_right, head_cy), Align2::RIGHT_CENTER, "Memory", col_font, INK_4, 0.0);
 
         let mut y = table.top() + Self::TABLE_HEAD_H;
         if sections + avail == 0.0 {
@@ -342,7 +342,7 @@ impl DashboardApp {
 
         // ---- downloaded ----
         if !rows_down.is_empty() {
-            Self::section(&p, left, right, &mut y, "DOWNLOADED");
+            Self::section(&p, left, right, &mut y, "Downloaded");
             let models = lock(&self.shared.models).clone();
             let current = self.draft.model_path(&self.shared.config_path);
             for &idx in &rows_down {
@@ -356,7 +356,7 @@ impl DashboardApp {
 
         // ---- available ----
         if !rows_avail.is_empty() {
-            Self::section(&p, left, right, &mut y, "AVAILABLE");
+            Self::section(&p, left, right, &mut y, "Available");
             for &idx in &rows_avail {
                 let entry = &CATALOG[idx];
                 let row = Rect::from_min_size(Pos2::new(left, y), Vec2::new(w, Self::ROW_H));
@@ -396,15 +396,13 @@ impl DashboardApp {
         let name_font = f_med(13.0);
         let max_w = row.width() - 18.0 - 280.0;
         let g = truncated(p, Pos2::new(row.left() + 18.0, row.top() + 12.0), max_w, name, name_font.clone(), INK, -0.08);
-        if let Some((label, fg, bg)) = badge {
-            let bf = f_semi(10.5);
-            let bw = text_width(p, label, &bf) + 14.0;
-            let br = Rect::from_min_size(
-                Pos2::new(row.left() + 18.0 + g.size().x + 8.0, row.top() + 12.0 + g.size().y * 0.5 - 9.0),
-                Vec2::new(bw, 18.0),
-            );
-            p.rect_filled(br, 9, bg);
-            text(p, br.center(), Align2::CENTER_CENTER, label, bf, fg);
+        if let Some((label, fg, _bg)) = badge {
+            // Status as a small dot plus quiet text, not a glowing pill.
+            let bf = f_med(11.0);
+            let cy = row.top() + 12.0 + g.size().y * 0.5;
+            let bx = row.left() + 18.0 + g.size().x + 10.0;
+            p.circle_filled(Pos2::new(bx + 3.0, cy), 3.0, fg);
+            text(p, Pos2::new(bx + 9.0, cy), Align2::LEFT_CENTER, label, bf, INK_3);
         }
         text(
             p,
