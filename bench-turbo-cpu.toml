@@ -1,0 +1,35 @@
+﻿[hotkey]
+trigger = "copilot"
+mode = "push_to_talk"
+
+[model]
+engine = "local"
+path = "models/ggml-large-v3-turbo-q5_0.bin"
+language = "en"
+threads = 8
+unload_after_minutes = 10
+flash_attn = false
+use_gpu = false
+beam_size = 5
+
+[cloud]
+url = "https://api.groq.com/openai/v1/audio/transcriptions"
+model = "whisper-large-v3-turbo"
+api_key = ""
+
+[output]
+method = "type"
+restore_clipboard = true
+
+[audio]
+device = "Microphone Array (AMD Audio Device)"
+max_seconds = 120
+wav_dir = ""
+
+[text]
+initial_prompt = "Grim is a local dictation app for Windows by Arrav. The user often says: Hi Grim, Hello Grim, Hey Grim. Terms: Copilot, whisper, Hindi, Hinglish."
+replacements = []
+remove_fillers = true
+fillers = []
+
+
