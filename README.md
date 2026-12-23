@@ -188,6 +188,9 @@ timings vary ±20% run to run):
 - **Hindi quality vs speed:** `base` is decent for English and passable for Hindi; `small` is clearly
   better for Hindi/Hinglish but is ~4× slower on this CPU. Try `base` first, switch to `small` only
   if Hindi accuracy matters more than latency (or wait for the Phase 5 engine evaluation).
+- **Threads:** on this 8-core CPU `threads = 8` was ~1.6–1.7× faster than 4 for both `small` and
+  `large-v3-turbo` (12 threads was slower than 8). Greedy decode (`beam_size = 1`) did not help the
+  large model; `flash_attn = true` was slower but used ~20% less RAM.
 - **Large V3 Turbo** is the most accurate local option, but at ~4.6× the time of `small` on this CPU
   it is only sensible for batch work (`--file`) or when latency truly does not matter. For accuracy
   in live dictation, the cloud engine below is the better trade.
