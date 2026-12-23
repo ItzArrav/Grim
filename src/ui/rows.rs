@@ -208,7 +208,8 @@ impl DashboardApp {
                     &[(sub, f_reg(12.5), INK_3)],
                 );
                 let top = y + 20.0;
-                paint_galley(p, Pos2::new(cx - g.size().x * 0.5, top), g);
+                // halign Center means the galley origin is the centre point.
+                paint_galley(p, Pos2::new(cx, top), g);
             }
         }
     }

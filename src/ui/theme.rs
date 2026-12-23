@@ -314,8 +314,25 @@ pub fn layout_paragraph(
     tracking: f32,
     parts: &[(&str, FontId, Color32)],
 ) -> Arc<Galley> {
+    layout_paragraph_rows(p, max_width, halign, line_height, tracking, 0, parts)
+}
+
+/// Like [`layout_paragraph`] but clamps to `max_rows` rows with an ellipsis (0 = unlimited).
+pub fn layout_paragraph_rows(
+    p: &Painter,
+    max_width: f32,
+    halign: Align,
+    line_height: Option<f32>,
+    tracking: f32,
+    max_rows: usize,
+    parts: &[(&str, FontId, Color32)],
+) -> Arc<Galley> {
     let mut job = LayoutJob::default();
     job.wrap.max_width = max_width;
+    job.wrap.max_rows = max_rows;
+    if max_rows > 0 {
+        job.wrap.overflow_character = Some('\u{2026}');
+    }
     job.halign = halign;
     for (s, font, color) in parts {
         job.append(

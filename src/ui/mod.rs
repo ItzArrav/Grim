@@ -1,4 +1,4 @@
-//! Native egui dashboard (Dictation / History / Settings), opened on demand.
+﻿//! Native egui dashboard (Dictation / History / Settings), opened on demand.
 //!
 //! Lifecycle: `spawn_manager` owns a small thread that waits for [`UiRequest::Open`]. Each open
 //! calls `eframe::run_native` on that thread (eframe 0.38 reuses one event loop, so the window can
@@ -586,7 +586,7 @@ impl DashboardApp {
                 p,
                 Pos2::new(logo.right() + 9.0, logo.center().y),
                 Align2::LEFT_CENTER,
-                "grim",
+                "Grim",
                 f_disp(20.0),
                 INK,
                 -0.7,
@@ -792,7 +792,7 @@ impl DashboardApp {
         // Support
         let support: [(&str, Icon, Option<&str>); 2] = [
             ("Shortcuts", Icon::Keyboard, None),
-            ("About grim", Icon::Info, Some("v0.2")),
+            ("About Grim", Icon::Info, Some("v0.2")),
         ];
         y += 10.0;
         if !collapsed && fits(y, 12.0 + 17.0 + 6.0 + 36.0) {
@@ -1012,8 +1012,8 @@ impl DashboardApp {
         (left, right, top)
     }
 
-    /// Subtitle under a page title, truncated with an ellipsis at `max_w` so it never runs
-    /// under the header tools (search box, buttons).
+    /// Subtitle under a page title. It wraps to at most two lines at `max_w` so the sentence
+    /// stays readable without running under the header tools (search box, buttons).
     pub(super) fn page_sub(
         p: &egui::Painter,
         left: f32,
@@ -1026,8 +1026,7 @@ impl DashboardApp {
         }
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = max_w;
-        job.wrap.max_rows = 1;
-        job.wrap.overflow_character = Some('\u{2026}');
+        job.wrap.max_rows = 2;
         for (s, font, color) in parts {
             job.append(
                 s,
@@ -1036,13 +1035,13 @@ impl DashboardApp {
                     font_id: font.clone(),
                     color: *color,
                     extra_letter_spacing: -0.06,
+                    line_height: Some(17.5),
                     ..Default::default()
                 },
             );
         }
         let g = p.layout_job(job);
-        let h = g.size().y;
-        p.galley(Pos2::new(left, top + 28.0 + (18.0 - h).max(0.0) * 0.5), g, Color32::WHITE);
+        p.galley(Pos2::new(left, top + 27.0), g, Color32::WHITE);
     }
 
     // ------------------------- overlays -------------------------
@@ -1191,7 +1190,7 @@ impl DashboardApp {
             p,
             Pos2::new(logo.right() + 12.0, logo.center().y),
             Align2::LEFT_CENTER,
-            "grim",
+            "Grim",
             f_disp(26.0),
             INK,
             -0.9,

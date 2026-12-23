@@ -1,4 +1,4 @@
-//! Dictation view: hero console (hotkey hint, waveform pill, last dictation, language chips),
+﻿//! Dictation view: hero console (hotkey hint, waveform pill, last dictation, language chips),
 //! stat cards, and the recent dictations list. On narrow windows the stats move under the hero
 //! as a row and the header drops its secondary button.
 
@@ -126,14 +126,15 @@ impl DashboardApp {
         card(&p, hero, R_CARD);
 
         let cx = hero.center().x;
-        let total_h = 26.0 + 8.0 + 18.0 + 22.0 + 58.0 + 20.0 + 44.0 + 18.0 + 28.0;
+        // hint + sub + pill + label + two quote lines + gap + chips
+        let total_h = 26.0 + 8.0 + 18.0 + 22.0 + 58.0 + 20.0 + 18.0 + 42.0 + 30.0 + 28.0;
         let htop = gy + 20.0 + ((hero_h - 40.0 - total_h) * 0.5).max(0.0);
         let hint_cy = htop + 13.0;
         let sub_cy = htop + 26.0 + 8.0 + 9.0;
         let pill_cy = htop + 26.0 + 8.0 + 18.0 + 22.0 + 29.0;
         let quote_top = htop + 26.0 + 8.0 + 18.0 + 22.0 + 58.0 + 20.0;
         let body_top = quote_top + 18.0;
-        let chips_cy = quote_top + 44.0 + 18.0 + 14.0;
+        let chips_cy = quote_top + 18.0 + 42.0 + 30.0;
 
         // hotkey hint: Hold [Shift] [Win] [F23] to dictate
         let parsed = Trigger::parse(&self.draft.hotkey.trigger).ok();
@@ -314,16 +315,18 @@ impl DashboardApp {
                         f_reg(13.5),
                     ),
                 };
-                let g = layout_paragraph(
+                // At most two lines, so a long dictation never runs into the chips below.
+                let g = layout_paragraph_rows(
                     &p,
                     560.0f32.min(hero_w - 40.0),
                     Align::Center,
                     Some(21.0),
                     -0.05,
+                    2,
                     &[(&body, font, color)],
                 );
-                let gw = g.size().x.min(hero_w - 40.0);
-                paint_galley(&p, Pos2::new(cx - gw * 0.5, body_top), g);
+                // Centred layout: the galley origin is its centre, so paint at cx.
+                paint_galley(&p, Pos2::new(cx, body_top), g);
             }
             Phase::Recording { started } => {
                 let elapsed = started.elapsed();
