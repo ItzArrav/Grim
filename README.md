@@ -183,10 +183,14 @@ timings vary ±20% run to run):
 | `ggml-base-q8_0.bin` | 78 MB | 281 MB | ~2.8 s | 0.26× |
 | `ggml-small-q5_1.bin` | 181 MB | 499 MB | 9–12 s | 0.8–1.1× |
 | `ggml-small-q5_1.bin`, `flash_attn = true` | 181 MB | 362 MB | 13–16 s | 1.2–1.5× |
+| `ggml-large-v3-turbo-q5_0.bin` | 547 MB | 1058 MB | ~42 s (10 s clip) | 4.3× |
 
 - **Hindi quality vs speed:** `base` is decent for English and passable for Hindi; `small` is clearly
   better for Hindi/Hinglish but is ~4× slower on this CPU. Try `base` first, switch to `small` only
   if Hindi accuracy matters more than latency (or wait for the Phase 5 engine evaluation).
+- **Large V3 Turbo** is the most accurate local option, but at ~4.6× the time of `small` on this CPU
+  it is only sensible for batch work (`--file`) or when latency truly does not matter. For accuracy
+  in live dictation, the cloud engine below is the better trade.
 - **Hindi output script:** whisper writes Hindi in Devanagari, and mixed Hinglish comes out half
   Devanagari / half English. To get romanized Hinglish, set `language = "hi"` and an
   `initial_prompt` such as `"Transcribe Hindi in Latin script, e.g. 'mujhe kal office jana hai'."`

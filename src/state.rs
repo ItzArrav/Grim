@@ -166,7 +166,7 @@ fn model_hints(display: &str) -> (String, String) {
     } else if d.contains("small") {
         ("Best Hindi & Hinglish - 4x slower here".into(), "~499 MB".into())
     } else if d.contains("turbo") {
-        ("Large accuracy at turbo speed".into(), "~1.2 GB (est.)".into())
+        ("Most accurate local - 4.6x slower than small here".into(), "~1.0 GB".into())
     } else if d.contains("medium") {
         ("More accurate - slow on CPU".into(), "~1.1 GB (est.)".into())
     } else if d.contains("large") {
