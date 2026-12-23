@@ -170,6 +170,10 @@ pub struct TextConfig {
     pub initial_prompt: String,
     /// Literal find/replace pairs applied after transcription, in order.
     pub replacements: Vec<(String, String)>,
+    /// Drop hesitation sounds ("um", "uh", "hmm", ...) from the transcript.
+    pub remove_fillers: bool,
+    /// Extra whole words to treat as fillers (on top of the built-in English + Hindi list).
+    pub fillers: Vec<String>,
 }
 
 impl Default for TextConfig {
@@ -177,6 +181,8 @@ impl Default for TextConfig {
         Self {
             initial_prompt: String::new(),
             replacements: Vec::new(),
+            remove_fillers: true,
+            fillers: Vec::new(),
         }
     }
 }
@@ -268,6 +274,8 @@ mod tests {
         assert_eq!(back.hotkey.trigger, "copilot");
         assert!(matches!(back.hotkey.mode, ActivationMode::PushToTalk));
         assert!(matches!(back.output.method, OutputMethod::Paste));
+        assert!(back.text.remove_fillers);
+        assert!(back.text.fillers.is_empty());
     }
 
     #[test]

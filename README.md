@@ -28,7 +28,7 @@ conventionally lowercase); the app itself is **Grim**.
 - **Tray mic indication**: the tray icon gets an orange dot (and "listening" tooltip) while the
   microphone is open, blue while transcribing, and the release build is a GUI app with no console.
 - Text injection: clipboard paste (with clipboard restore) or SendInput unicode typing.
-- Text cleanup: strips `[BLANK_AUDIO]`-style annotations and silence hallucinations, literal replacements.
+- Text cleanup: strips `[BLANK_AUDIO]`-style annotations and silence hallucinations, removes filler words ("um", "uh", "hmm", ...), literal replacements.
 - **Tray icon** (Open Grim / Start-stop dictation / Quit) and a **single instance**: launching `grim.exe`
   again just opens the dashboard of the running copy.
 - **On-demand dashboard** (`--ui`, tray, or second launch): native `egui`/`eframe` window with
@@ -104,6 +104,7 @@ language = "auto"          # auto | en | hi
 threads = 4                # 4 is the sweet spot; more threads barely help and steal CPU
 unload_after_minutes = 0   # 0 = keep resident; >0 unloads the model after N idle minutes
 flash_attn = false         # true = ~25% less RAM but ~1.8x slower on CPU (measured)
+beam_size = 5              # 1 = greedy (fastest); >1 = beam search, more accurate, ~13% slower
 
 [cloud]                    # only used when [model] engine = "cloud"
 url = "https://api.groq.com/openai/v1/audio/transcriptions"
@@ -122,6 +123,8 @@ wav_dir = ""               # e.g. "clips" to dump every recording as 16 kHz WAV
 [text]
 initial_prompt = ""        # leave empty for auto language (see Hindi notes)
 replacements = []          # e.g. [["grimp", "grim"], ["whisper flow", "WhisperFlow"]]
+remove_fillers = true      # drop "um", "uh", "hmm", "ah", ... (English + Hindi)
+fillers = []               # extra whole words to drop, e.g. ["basically", "matlab"]
 ```
 
 ### Hotkey presets

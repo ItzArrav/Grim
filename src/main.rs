@@ -454,7 +454,7 @@ impl Core {
         let meta = self.pending.pop_front();
         match result {
             Ok(tr) => {
-                let text = postprocess::clean(&tr.text, &self.cfg.text.replacements);
+                let text = postprocess::clean(&tr.text, &self.cfg.text);
                 if text.is_empty() {
                     println!("\u{bb} (nothing recognized)");
                     self.shared
@@ -759,7 +759,7 @@ fn transcribe_file(cfg: &Config, model_path: &std::path::Path, wav: &std::path::
         engine.transcribe(&audio16k)?
     };
     let ms = t1.elapsed().as_secs_f64() * 1000.0;
-    let text = postprocess::clean(&raw, &cfg.text.replacements);
+    let text = postprocess::clean(&raw, &cfg.text);
     println!("{text}");
     println!();
     println!(

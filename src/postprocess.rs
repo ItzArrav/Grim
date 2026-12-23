@@ -1,5 +1,8 @@
 //! Lightweight text cleanup: strip whisper's non-speech annotations and known
-//! silence hallucinations, apply user replacements. No LLM, no allocations beyond the string.
+//! silence hallucinations, drop filler words, apply user replacements.
+//! No LLM, no allocations beyond the string.
+
+use crate::config::TextConfig;
 
 /// Whole-utterance hallucinations whisper produces on silence or noise.
 const HALLUCINATIONS: &[&str] = &[
@@ -18,7 +21,7 @@ const HALLUCINATIONS: &[&str] = &[
     "okay",
 ];
 
-pub fn clean(raw: &str, replacements: &[(String, String)]) -> String {
+pub fn clean(raw: &str, text_cfg: &TextConfig) -> String {
     // Remove [bracketed], (parenthesized) and *starred* non-speech annotations.
     let mut stripped = String::with_capacity(raw.len());
     let mut depth_square = 0usize;
@@ -53,13 +56,129 @@ pub fn clean(raw: &str, replacements: &[(String, String)]) -> String {
         return String::new();
     }
 
+    // Hesitations go before the name fix so "hi, um, Graham" still becomes "hi, Grim".
+    if text_cfg.remove_fillers {
+        text = strip_fillers(&text, &text_cfg.fillers);
+        if text.is_empty() {
+            return String::new();
+        }
+    }
+
     text = fix_grim_name(&text);
-    for (from, to) in replacements {
+    for (from, to) in &text_cfg.replacements {
         if !from.is_empty() {
             text = text.replace(from.as_str(), to.as_str());
         }
     }
     text.trim().to_string()
+}
+
+// ------------------------------ filler words ------------------------------
+
+/// Hesitation sounds removed by default. Matched as whole words, ignoring case
+/// and surrounding punctuation.
+const FILLERS: &[&str] = &[
+    "um", "umm", "ummm", "ummmm", "uhm", "uh", "uhh", "uhhh", "uhhhh", "er", "erm",
+    "hmm", "hmmm", "hmmmm", "hm", "mm", "mmm", "ah", "ahh", "aah", "ahhh",
+    // Devanagari hesitations: um, uh, hmmm, ah
+    "\u{909}\u{92e}",
+    "\u{909}\u{939}",
+    "\u{939}\u{92e}\u{94d}\u{92e}",
+    "\u{905}\u{939}",
+];
+
+/// Splits a word into (leading punctuation, core, trailing punctuation).
+fn split_word(word: &str) -> (&str, &str, &str) {
+    let start = word
+        .char_indices()
+        .find(|(_, c)| c.is_alphanumeric())
+        .map(|(i, _)| i)
+        .unwrap_or(word.len());
+    let end = word
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_alphanumeric())
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(start);
+    (&word[..start], &word[start..end], &word[end..])
+}
+
+fn is_filler(core: &str, extra: &[String]) -> bool {
+    if core.is_empty() {
+        return false;
+    }
+    let lower = core.to_lowercase();
+    FILLERS.contains(&lower.as_str())
+        || extra
+            .iter()
+            .any(|f| !f.trim().is_empty() && f.trim().to_lowercase() == lower)
+}
+
+fn is_number(word: &str) -> bool {
+    let (_, core, _) = split_word(word);
+    !core.is_empty() && core.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+}
+
+/// Removes hesitation sounds and the punctuation that only existed because of
+/// them: "I, um, think so." becomes "I think so.", "Hmm." becomes "".
+fn strip_fillers(text: &str, extra: &[String]) -> String {
+    let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
+    let mut kept: Vec<String> = Vec::with_capacity(words.len());
+    let mut dropped_leading = false;
+    for (i, word) in words.iter().enumerate() {
+        let (_, core, post) = split_word(word);
+        // "10 mm" is a unit, not a hesitation.
+        let after_number = kept.last().map(|w| is_number(w)).unwrap_or(false);
+        if !is_filler(core, extra) || after_number {
+            kept.push((*word).to_string());
+            continue;
+        }
+        if kept.is_empty() {
+            dropped_leading = true;
+        }
+        // Keep a sentence ending the filler carried ("I think, hmm. What next?").
+        if let Some(prev) = kept.last_mut() {
+            if let Some(t) = post.chars().find(|c| matches!(c, '.' | '?' | '!')) {
+                if prev.ends_with(',') {
+                    prev.pop();
+                    prev.push(t);
+                } else if !matches!(prev.chars().last(), Some('.' | '?' | '!')) {
+                    prev.push(t);
+                }
+            }
+        }
+        // "I, um, think" -> "I think": the comma before the filler was the pause.
+        let next_lower = words[i + 1..]
+            .iter()
+            .find(|w| !w.is_empty())
+            .map(|w| {
+                split_word(w)
+                    .1
+                    .chars()
+                    .next()
+                    .map(|c| c.is_lowercase())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if next_lower {
+            if let Some(prev) = kept.last_mut() {
+                if prev.ends_with(',') {
+                    prev.pop();
+                }
+            }
+        }
+    }
+    let mut out = kept.join(" ");
+    // A leading hesitation took the sentence's capital with it: "um, hello" -> "Hello".
+    if dropped_leading {
+        if let Some(first) = out.chars().next() {
+            if first.is_lowercase() {
+                let upper: String = first.to_uppercase().collect();
+                out = upper + &out[first.len_utf8()..];
+            }
+        }
+    }
+    out
 }
 
 // ----------------------------- the product name -----------------------------
@@ -158,45 +277,92 @@ fn fix_grim_name(text: &str) -> String {
 mod tests {
     use super::*;
 
+    fn cfg(reps: &[(&str, &str)]) -> TextConfig {
+        TextConfig {
+            replacements: reps
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            ..TextConfig::default()
+        }
+    }
+
     #[test]
     fn strips_annotations() {
-        assert_eq!(clean("[BLANK_AUDIO] hello (soft music) world", &[]), "hello world");
-        assert_eq!(clean("*sigh* let's go", &[]), "let's go");
+        assert_eq!(clean("[BLANK_AUDIO] hello (soft music) world", &cfg(&[])), "hello world");
+        assert_eq!(clean("*sigh* let's go", &cfg(&[])), "let's go");
     }
 
     #[test]
     fn drops_hallucinations() {
-        assert_eq!(clean("Thank you.", &[]), "");
-        assert_eq!(clean("...", &[]), "");
+        assert_eq!(clean("Thank you.", &cfg(&[])), "");
+        assert_eq!(clean("...", &cfg(&[])), "");
     }
 
     #[test]
     fn keeps_normal_text() {
-        assert_eq!(clean("  hello   world  ", &[]), "hello world");
-        assert_eq!(clean("\u{92e}\u{948}\u{902} \u{920}\u{940}\u{915} \u{939}\u{942}\u{901}", &[]), "\u{92e}\u{948}\u{902} \u{920}\u{940}\u{915} \u{939}\u{942}\u{901}");
+        assert_eq!(clean("  hello   world  ", &cfg(&[])), "hello world");
+        assert_eq!(
+            clean("\u{92e}\u{948}\u{902} \u{920}\u{940}\u{915} \u{939}\u{942}\u{901}", &cfg(&[])),
+            "\u{92e}\u{948}\u{902} \u{920}\u{940}\u{915} \u{939}\u{942}\u{901}"
+        );
     }
 
     #[test]
     fn applies_replacements() {
-        let reps = vec![("grin".to_string(), "Grim".to_string())];
-        assert_eq!(clean("i use grin daily", &reps), "i use Grim daily");
+        assert_eq!(clean("i use grin daily", &cfg(&[("grin", "Grim")])), "i use Grim daily");
     }
 
     #[test]
     fn keeps_the_name_grim() {
         // exact variants, any case
-        assert_eq!(clean("hello grim", &[]), "hello Grim");
-        assert_eq!(clean("Hello Grimm!", &[]), "Hello Grim!");
+        assert_eq!(clean("hello grim", &cfg(&[])), "hello Grim");
+        assert_eq!(clean("Hello Grimm!", &cfg(&[])), "Hello Grim!");
         // near miss right after a greeting
-        assert_eq!(clean("hi Graham, how are you", &[]), "hi Grim, how are you");
-        assert_eq!(clean("hey gram", &[]), "hey Grim");
+        assert_eq!(clean("hi Graham, how are you", &cfg(&[])), "hi Grim, how are you");
+        assert_eq!(clean("hey gram", &cfg(&[])), "hey Grim");
         // Devanagari rendering of the name
         assert_eq!(
-            clean("\u{939}\u{93e}\u{92f} \u{917}\u{94d}\u{930}\u{93f}\u{92e}", &[]),
+            clean("\u{939}\u{93e}\u{92f} \u{917}\u{94d}\u{930}\u{93f}\u{92e}", &cfg(&[])),
             "\u{939}\u{93e}\u{92f} Grim"
         );
         // but Graham is left alone when it is not a name after a greeting
-        assert_eq!(clean("send it to Graham", &[]), "send it to Graham");
-        assert_eq!(clean("a big grin", &[]), "a big grin");
+        assert_eq!(clean("send it to Graham", &cfg(&[])), "send it to Graham");
+        assert_eq!(clean("a big grin", &cfg(&[])), "a big grin");
+    }
+
+    #[test]
+    fn removes_filler_words() {
+        let c = cfg(&[]);
+        assert_eq!(clean("Um, hello there.", &c), "Hello there.");
+        assert_eq!(clean("I, um, think so.", &c), "I think so.");
+        assert_eq!(clean("Hmm.", &c), "");
+        assert_eq!(clean("Ahh, that feels good.", &c), "That feels good.");
+        assert_eq!(clean("so uh maybe we go", &c), "so maybe we go");
+        assert_eq!(clean("hmm hmm hmm", &c), "");
+        // a number in front makes it a unit, not a hesitation
+        assert_eq!(clean("10 mm wrench", &c), "10 mm wrench");
+    }
+
+    #[test]
+    fn filler_removal_keeps_sentence_flow() {
+        let c = cfg(&[]);
+        assert_eq!(clean("I think, hmm. What next?", &c), "I think. What next?");
+        // fillers are removed before the name fix, so the near miss still lands
+        assert_eq!(clean("hi, um, Graham", &c), "hi, Grim");
+    }
+
+    #[test]
+    fn filler_removal_is_configurable() {
+        let off = TextConfig {
+            remove_fillers: false,
+            ..TextConfig::default()
+        };
+        assert_eq!(clean("um, hello", &off), "um, hello");
+        let extra = TextConfig {
+            fillers: vec!["basically".into()],
+            ..TextConfig::default()
+        };
+        assert_eq!(clean("it is basically done", &extra), "it is done");
     }
 }
