@@ -188,6 +188,9 @@ timings vary ±20% run to run):
 - **Hindi quality vs speed:** `base` is decent for English and passable for Hindi; `small` is clearly
   better for Hindi/Hinglish but is ~4× slower on this CPU. Try `base` first, switch to `small` only
   if Hindi accuracy matters more than latency (or wait for the Phase 5 engine evaluation).
+- **Short clips are cheap:** the encoder window is capped to the clip length (+1 s), so a 7 s
+  dictation no longer pays for whisper's fixed 30 s window. On a 10 s clip that was 2.4 s for
+  `small` (was 5.6 s) and 8.8 s for `large-v3-turbo` (was 25 s).
 - **Threads:** on this 8-core CPU `threads = 8` was ~1.6–1.7× faster than 4 for both `small` and
   `large-v3-turbo` (12 threads was slower than 8). Greedy decode (`beam_size = 1`) did not help the
   large model; `flash_attn = true` was slower but used ~20% less RAM.

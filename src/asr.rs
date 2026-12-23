@@ -139,6 +139,15 @@ impl AsrEngine {
         if let Some(prompt) = &self.initial_prompt {
             params.set_initial_prompt(prompt);
         }
+        // The encoder always runs a full 30 s window (1500 audio tokens), even for a
+        // two-word dictation. For a single-window clip, cap the window to the clip
+        // (+1 s margin) so short recordings don't pay for silence. Longer audio is
+        // split into 30 s windows by whisper, so it keeps the default.
+        if audio_16k.len() <= 30 * 16_000 {
+            let secs = audio_16k.len() as f32 / 16_000.0;
+            let audio_ctx = (((secs.ceil() as i32) + 1) * 50).min(1500);
+            params.set_audio_ctx(audio_ctx);
+        }
 
         self.state
             .full(params, audio_16k)
