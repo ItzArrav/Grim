@@ -1,4 +1,4 @@
-//! grim - low-memory local dictation for Windows.
+﻿//! grim - low-memory local dictation for Windows.
 //!
 //! Hold (or toggle) a hotkey, speak English or Hindi, and the transcript is pasted
 //! into whatever app has focus. Local-only: audio never leaves the machine.
@@ -310,6 +310,7 @@ fn worker_config(cfg: &Config, model_path: &Path) -> asr::WorkerConfig {
         language: cfg.model.language.clone(),
         initial_prompt: cfg.text.initial_prompt.clone(),
         flash_attn: cfg.model.flash_attn,
+        beam_size: cfg.model.beam_size,
         unload_after_minutes: cfg.model.unload_after_minutes,
     }
 }
@@ -751,6 +752,7 @@ fn transcribe_file(cfg: &Config, model_path: &std::path::Path, wav: &std::path::
             language: cfg.model.language.clone(),
             initial_prompt: cfg.text.initial_prompt.clone(),
             flash_attn: cfg.model.flash_attn,
+        beam_size: cfg.model.beam_size,
             unload_after_minutes: 0,
         })?;
         load_ms = t0.elapsed().as_secs_f64() * 1000.0;

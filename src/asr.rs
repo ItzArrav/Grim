@@ -42,6 +42,8 @@ pub struct WorkerConfig {
     pub language: String,
     pub initial_prompt: String,
     pub flash_attn: bool,
+    /// 1 = greedy, >1 = beam search.
+    pub beam_size: usize,
     /// 0 = keep resident forever; >0 = drop the model after this many idle minutes.
     pub unload_after_minutes: u64,
 }
@@ -70,6 +72,7 @@ pub struct AsrEngine {
     threads: i32,
     language: Option<String>,
     initial_prompt: Option<String>,
+    beam_size: usize,
 }
 
 impl AsrEngine {
@@ -105,12 +108,21 @@ impl AsrEngine {
             threads: cfg.threads.clamp(1, 32) as i32,
             language,
             initial_prompt,
+            beam_size: cfg.beam_size.clamp(1, 8),
         })
     }
 
     /// Transcribes 16 kHz mono f32 PCM. Returns the joined segment text (not yet cleaned) + language.
     pub fn transcribe(&mut self, audio_16k: &[f32]) -> Result<(String, String)> {
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        let strategy = if self.beam_size > 1 {
+            SamplingStrategy::BeamSearch {
+                beam_size: self.beam_size as i32,
+                patience: 1.0,
+            }
+        } else {
+            SamplingStrategy::Greedy { best_of: 1 }
+        };
+        let mut params = FullParams::new(strategy);
         params.set_n_threads(self.threads);
         params.set_language(self.language.as_deref());
         params.set_translate(false);
