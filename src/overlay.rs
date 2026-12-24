@@ -19,6 +19,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
 };
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -282,31 +283,39 @@ fn run_overlay(shared: Arc<Shared>, wake_rx: Receiver<()>) {
     };
 
     let mut visible = false;
+    let mut timer_active = false;
     let mut surface: Option<DibSurface> = None;
-    let mut alpha = 0.0f32;
-    let mut slide_t = 0.0f32;
+    let mut reveal = 0.0f32;
     let mut smoothed_level = 0.0f32;
     let mut active_mode = VisualMode::Recording;
-    let mut bars = [0.18f32; BAR_COUNT];
+    let mut aura_rgb = aura_color(VisualMode::Recording);
+    let mut bars = [0.16f32; BAR_COUNT];
     let t0 = Instant::now();
     let mut last_tick = Instant::now();
 
     loop {
         if !visible {
+            if timer_active {
+                // Restore default Windows timer resolution when idle so power impact stays zero.
+                unsafe { timeEndPeriod(1) };
+                timer_active = false;
+            }
             // Sleep completely until something wakes us up (0% CPU at idle).
             if wake_rx.recv().is_err() {
                 break;
             }
             while wake_rx.try_recv().is_ok() {}
+            unsafe { timeBeginPeriod(1) };
+            timer_active = true;
             last_tick = Instant::now();
         } else {
-            let _ = wake_rx.recv_timeout(Duration::from_millis(16));
+            let _ = wake_rx.recv_timeout(Duration::from_millis(8));
             while wake_rx.try_recv().is_ok() {}
             pump_messages();
         }
 
         let now = Instant::now();
-        let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.08);
+        let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.05);
         last_tick = now;
 
         let (enabled, whisper_mode) = {
@@ -326,14 +335,12 @@ fn run_overlay(shared: Arc<Shared>, wake_rx: Receiver<()>) {
 
         if phase_mode != VisualMode::Hidden {
             active_mode = phase_mode;
-            alpha = (alpha + dt / 0.14).min(1.0);
-            slide_t = (slide_t + dt / 0.16).min(1.0);
+            reveal = (reveal + dt / 0.20).min(1.0);
         } else {
-            alpha = (alpha - dt / 0.20).max(0.0);
-            slide_t = (slide_t - dt / 0.22).max(0.0);
+            reveal = (reveal - dt / 0.28).max(0.0);
         }
 
-        if alpha <= 0.001 && phase_mode == VisualMode::Hidden {
+        if reveal <= 0.001 && phase_mode == VisualMode::Hidden {
             if visible {
                 // SAFETY: hides the overlay without stealing focus, then frees the DIB surface.
                 unsafe {
@@ -343,7 +350,15 @@ fn run_overlay(shared: Arc<Shared>, wake_rx: Receiver<()>) {
                 visible = false;
             }
             smoothed_level = 0.0;
+            bars = [0.16f32; BAR_COUNT];
             continue;
+        }
+
+        // Smoothly morph aura hue across Recording / Meeting / Transcribing transitions.
+        let target_rgb = aura_color(active_mode);
+        let color_mix = (dt * 9.0).min(1.0);
+        for c in 0..3 {
+            aura_rgb[c] += (target_rgb[c] - aura_rgb[c]) * color_mix;
         }
 
         let (wa, scale) = current_work_area();
@@ -366,24 +381,25 @@ fn run_overlay(shared: Arc<Shared>, wake_rx: Receiver<()>) {
         let raw_level = f32::from_bits(shared.level.load(Ordering::Relaxed));
         let sens = if whisper_mode { 14.0 } else { 4.5 };
         let target_lvl = if active_mode == VisualMode::Transcribing {
-            0.25
+            0.28
         } else {
             (raw_level * sens).clamp(0.0, 1.0)
         };
-        let rate = if target_lvl > smoothed_level { 18.0 } else { 7.5 };
+        let rate = if target_lvl > smoothed_level { 16.0 } else { 6.5 };
         smoothed_level += (target_lvl - smoothed_level) * (dt * rate).min(1.0);
 
         let elapsed = t0.elapsed().as_secs_f32();
-        update_bars(&mut bars, smoothed_level, active_mode, elapsed);
+        update_bars(&mut bars, smoothed_level, active_mode, elapsed, dt);
 
-        render_frame(
+        render_frame_rgb(
             surf.as_slice_mut(),
             w as usize,
             h as usize,
             scale,
-            alpha,
-            slide_t,
+            reveal,
+            reveal,
             active_mode,
+            aura_rgb,
             smoothed_level,
             &bars,
         );
@@ -416,25 +432,42 @@ fn run_overlay(shared: Arc<Shared>, wake_rx: Receiver<()>) {
             }
         }
     }
+    if timer_active {
+        unsafe { timeEndPeriod(1) };
+    }
 }
 
-fn update_bars(bars: &mut [f32; BAR_COUNT], level: f32, mode: VisualMode, elapsed: f32) {
+fn aura_color(mode: VisualMode) -> [f32; 3] {
+    match mode {
+        VisualMode::Meeting => [0.93, 0.45, 0.49],      // warm rose-coral
+        VisualMode::Transcribing => [0.55, 0.72, 0.98], // cool sky-indigo
+        _ => [0.76, 0.56, 0.97],                        // soft lavender-violet
+    }
+}
+
+fn update_bars(
+    bars: &mut [f32; BAR_COUNT],
+    level: f32,
+    mode: VisualMode,
+    elapsed: f32,
+    dt: f32,
+) {
     let mid = (BAR_COUNT as f32 - 1.0) * 0.5;
     for (i, bar) in bars.iter_mut().enumerate() {
         let dist = ((i as f32 - mid).abs() / mid).clamp(0.0, 1.0);
-        let bell = 1.0 - 0.55 * dist * dist;
-        if mode == VisualMode::Transcribing {
-            // Smooth traveling shimmer wave while Whisper completes.
-            let wave = ((elapsed * 6.5 - i as f32 * 0.55).sin() * 0.5 + 0.5).powf(1.6);
-            *bar = 0.22 + 0.55 * wave * (0.6 + 0.4 * bell);
+        let bell = 1.0 - 0.52 * dist * dist;
+        let target = if mode == VisualMode::Transcribing {
+            let wave = ((elapsed * 5.2 - i as f32 * 0.58).sin() * 0.5 + 0.5).powf(1.5);
+            0.20 + 0.52 * wave * (0.6 + 0.4 * bell)
         } else {
             let harmonic = 0.5
-                + 0.5
-                    * (elapsed * (8.5 + (i % 3) as f32 * 2.1) + i as f32 * 1.17).sin();
-            let idle = 0.18 + 0.12 * bell;
-            let voice = level * (0.45 + 0.55 * harmonic) * bell;
-            *bar = (idle + voice * 0.82).clamp(0.14, 1.0);
-        }
+                + 0.5 * (elapsed * 6.8 - (i as f32 - mid).abs() * 0.65 + (i as f32) * 0.35).sin();
+            let idle = 0.16 + 0.10 * bell * (0.85 + 0.15 * (elapsed * 2.4 + i as f32 * 0.4).sin());
+            let voice = level * (0.42 + 0.58 * harmonic) * bell;
+            (idle + voice * 0.84).clamp(0.14, 1.0)
+        };
+        let speed = if target > *bar { 22.0 } else { 9.5 };
+        *bar += (target - *bar) * (dt * speed).min(1.0);
     }
 }
 
@@ -442,6 +475,13 @@ fn update_bars(bars: &mut [f32; BAR_COUNT], level: f32, mode: VisualMode, elapse
 fn ease_out_cubic(t: f32) -> f32 {
     let u = 1.0 - t.clamp(0.0, 1.0);
     1.0 - u * u * u
+}
+
+#[inline]
+fn ease_out_quint(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    let u2 = u * u;
+    1.0 - u2 * u2 * u
 }
 
 #[inline]
@@ -478,37 +518,56 @@ pub fn render_frame(
     level: f32,
     bars: &[f32; BAR_COUNT],
 ) {
+    render_frame_rgb(buf, w, h, scale, alpha, slide_t, mode, aura_color(mode), level, bars);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_frame_rgb(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    scale: f32,
+    alpha: f32,
+    slide_t: f32,
+    mode: VisualMode,
+    aura_rgb: [f32; 3],
+    level: f32,
+    bars: &[f32; BAR_COUNT],
+) {
     if buf.len() < w * h || w < 8 || h < 8 {
         return;
     }
 
     let oa = ease_out_cubic(alpha);
-    let slide = (1.0 - ease_out_cubic(slide_t)) * 14.0 * scale;
+    let ease_pos = ease_out_quint(slide_t);
+    let slide = (1.0 - ease_pos) * 16.0 * scale;
+    let pill_scale = 0.90 + 0.10 * ease_pos;
     let cx = w as f32 * 0.5;
 
-    // 1) Bottom-edge soft ambient aura (feathers completely to 0 before left/right/top edges).
-    let (ar, ag, ab) = match mode {
-        VisualMode::Meeting => (0.93, 0.45, 0.49),      // warm rose-coral
-        VisualMode::Transcribing => (0.55, 0.72, 0.98), // cool sky-indigo
-        _ => (0.76, 0.56, 0.97),                        // soft lavender-violet
-    };
-    let aura_strength = (0.34 + 0.14 * level) * oa;
+    let [ar, ag, ab] = aura_rgb;
+    let aura_strength = (0.32 + 0.14 * level) * oa;
 
-    let mut hx = vec![0.0f32; w];
+    let mut hx_buf = [0.0f32; 2048];
+    let mut hx_vec: Vec<f32> = Vec::new();
+    let hx: &mut [f32] = if w <= hx_buf.len() {
+        &mut hx_buf[..w]
+    } else {
+        hx_vec.resize(w, 0.0);
+        &mut hx_vec
+    };
     for (xi, slot) in hx.iter_mut().enumerate() {
-        let u = (xi as f32 - cx) / (w as f32 * 0.36);
-        let gauss = (-u * u * 1.9).exp();
-        // Force an exact zero margin over the outer 6% of the canvas so no clip edge ever shows.
-        let edge = (xi.min(w - 1 - xi) as f32 / (w as f32 * 0.08)).clamp(0.0, 1.0);
+        let u = (xi as f32 - cx) / (w as f32 * 0.34);
+        let gauss = (-u * u * 2.0).exp();
+        let edge = (xi.min(w - 1 - xi) as f32 / (w as f32 * 0.10)).clamp(0.0, 1.0);
         *slot = gauss * edge * edge * (3.0 - 2.0 * edge);
     }
 
-    let pill_w = 96.0 * scale;
-    let pill_h = 44.0 * scale;
+    let pill_w = 96.0 * scale * pill_scale;
+    let pill_h = 44.0 * scale * pill_scale;
     let pill_hw = pill_w * 0.5;
     let pill_hh = pill_h * 0.5;
     let pill_r = pill_hh;
-    let pill_cy = h as f32 - (22.0 * scale + pill_hh) + slide;
+    let pill_cy = h as f32 - (22.0 * scale + 22.0 * scale) + slide;
 
     let shadow_pad = 16.0 * scale;
     let bx0 = ((cx - pill_hw - shadow_pad).floor() as isize).max(0) as usize;
@@ -516,22 +575,25 @@ pub fn render_frame(
     let by0 = ((pill_cy - pill_hh - shadow_pad).floor() as isize).max(0) as usize;
     let by1 = ((pill_cy + pill_hh + shadow_pad + 4.0 * scale).ceil() as isize).min(h as isize) as usize;
 
-    let bar_w = 2.4 * scale;
-    let bar_step = 5.6 * scale;
+    let bar_w = 2.4 * scale * pill_scale;
+    let bar_step = 5.6 * scale * pill_scale;
     let bar_hw = bar_w * 0.5;
     let bar_r = bar_hw;
     let bar_span_start = cx - (BAR_COUNT as f32 - 1.0) * 0.5 * bar_step;
+    let bar_bloom = 0.40 + 0.60 * ease_pos;
 
     for y in 0..h {
         let dist_bottom = (h - 1 - y) as f32;
+        let top_t = (y as f32 / (h as f32 * 0.18)).clamp(0.0, 1.0);
+        let top_fade = top_t * top_t * (3.0 - 2.0 * top_t);
         let row_off = y * w;
         let in_pill_y = y >= by0 && y < by1;
 
         for x in 0..w {
             let h_env = hx[x];
-            let max_h = (h as f32 * 0.88) * (0.28 + 0.72 * h_env);
+            let max_h = (h as f32 * 0.85) * (0.28 + 0.72 * h_env);
             let vt = (dist_bottom / max_h.max(1.0)).clamp(0.0, 1.0);
-            let vy = (1.0 - vt) * (1.0 - vt) * (1.0 - 0.12 * vt);
+            let vy = (1.0 - vt) * (1.0 - vt) * (1.0 - vt) * top_fade;
             let aa = aura_strength * h_env * vy;
 
             let mut px = [ar * aa, ag * aa, ab * aa, aa];
@@ -571,7 +633,7 @@ pub fn render_frame(
                     let idx = idx_f.round() as isize;
                     if idx >= 0 && (idx as usize) < BAR_COUNT {
                         let b_cx = bar_span_start + idx as f32 * bar_step;
-                        let b_hh = (2.6 + bars[idx as usize] * 9.8) * scale;
+                        let b_hh = (2.4 + bars[idx as usize] * bar_bloom * 9.8) * scale * pill_scale;
                         let sd_b = sd_round_box(fx - b_cx, fy - pill_cy, bar_hw, b_hh, bar_r);
                         let b_cov = (0.5 - sd_b).clamp(0.0, 1.0);
                         if b_cov > 0.0 {
