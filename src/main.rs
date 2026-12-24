@@ -259,7 +259,7 @@ fn run() -> Result<()> {
             Duration::from_secs(86_400)
         };
         if let Some(d) = core.next_send_delay() {
-            tick = tick.min(d);
+            tick = tick.min(d).min(Duration::from_secs(1));
         }
         channel::select! {
             recv(hk_rx) -> msg => {
@@ -430,13 +430,20 @@ impl Core {
             Phase::Idle
         };
         let (tip, status) = match &phase {
-            Phase::Idle => ("Grim - ready", 0),
-            Phase::Recording { .. } => ("Grim - listening (mic on)...", 1),
-            Phase::Meeting { .. } => ("Grim - recording meeting notes...", 1),
-            Phase::Transcribing { .. } => ("Grim - transcribing...", 2),
+            Phase::Idle => {
+                if let Some(d) = self.next_send_delay() {
+                    let secs = d.as_secs().max(1);
+                    (format!("Grim - sending in {secs}s..."), 2)
+                } else {
+                    ("Grim - ready".to_string(), 0)
+                }
+            }
+            Phase::Recording { .. } => ("Grim - listening (mic on)...".to_string(), 1),
+            Phase::Meeting { .. } => ("Grim - recording meeting notes...".to_string(), 1),
+            Phase::Transcribing { .. } => ("Grim - transcribing...".to_string(), 2),
         };
         self.shared.set_phase(phase);
-        self.shared.set_tray_status(tip, status);
+        self.shared.set_tray_status(&tip, status);
     }
 
     fn on_hotkey(&mut self, ev: HotkeyEvent) {
@@ -472,6 +479,7 @@ impl Core {
                 rest.push(s);
             }
         }
+        let had_pending = !ready.is_empty() || !rest.is_empty();
         self.scheduled_sends = rest;
         for s in ready {
             if foreground::is_foreground_hwnd(s.hwnd) {
@@ -494,6 +502,9 @@ impl Core {
                     format!("Delayed send skipped (switched away from {})", s.app),
                 );
             }
+        }
+        if had_pending {
+            self.refresh_phase();
         }
     }
 
@@ -555,8 +566,8 @@ impl Core {
         };
         let mut audio_cfg = self.cfg.audio.clone();
         audio_cfg.max_seconds = audio_cfg.max_seconds.max(7200);
-        match audio::start(&audio_cfg, self.shared.level.clone()) {
-            Ok(recorder) => {
+        match audio::start_with_loopback(&audio_cfg, self.shared.level.clone()) {
+            Ok((recorder, loopback_on)) => {
                 let id = self.next_session_id;
                 self.next_session_id += 1;
                 let model = asr::model_display_name(&self.cfg.model_path(&self.config_path));
@@ -582,9 +593,12 @@ impl Core {
                     wav_chunks: Vec::new(),
                     is_meeting: true,
                 });
-                println!("\u{2026} meeting notes started -> {rel}");
-                self.shared
-                    .notice(NoticeKind::Info, format!("Meeting notes started ({rel})"));
+                let suffix = if loopback_on { " + system audio" } else { "" };
+                println!("\u{2026} meeting notes started{suffix} -> {rel}");
+                self.shared.notice(
+                    NoticeKind::Info,
+                    format!("Meeting notes started ({rel}{suffix})"),
+                );
                 self.refresh_phase();
             }
             Err(e) => {
@@ -945,8 +959,30 @@ impl Core {
                         action: postprocess::CommandAction::None,
                     }
                 };
+                let profile = foreground::app_profile(&pend.app);
+                if self.cfg.text.ai_polish
+                    && !self.cfg.cloud.api_key.trim().is_empty()
+                    && !parsed.text.trim().is_empty()
+                {
+                    let (instruction, body) = if self.cfg.text.voice_commands {
+                        postprocess::parse_ai_instruction(&parsed.text)
+                    } else {
+                        (None, parsed.text.clone())
+                    };
+                    let profile_label = match profile {
+                        foreground::AppProfile::Chat => "Chat / Messaging",
+                        foreground::AppProfile::Terminal => "Terminal / Shell",
+                        foreground::AppProfile::Code => "Code Editor / IDE",
+                        foreground::AppProfile::Browser => "Browser / Search",
+                        foreground::AppProfile::Document => "Document / Email",
+                    };
+                    match cloud::polish_text(&body, instruction, profile_label, &self.cfg.cloud) {
+                        Ok(polished) if !polished.trim().is_empty() => parsed.text = polished,
+                        Ok(_) => {}
+                        Err(e) => eprintln!("[grim] cloud ai_polish skipped: {e:#}"),
+                    }
+                }
                 if self.cfg.text.context_aware && !parsed.text.is_empty() {
-                    let profile = foreground::app_profile(&pend.app);
                     parsed.text = postprocess::apply_context(&parsed.text, profile);
                 }
                 if parsed.text.is_empty() && parsed.action == postprocess::CommandAction::None {
@@ -1139,6 +1175,30 @@ impl Core {
                         };
                         lock(&self.shared.history).push(&self.shared.history_path, entry);
                         self.shared.notify();
+                    }
+                    if words > 15
+                        && self.cfg.text.ai_polish
+                        && !self.cfg.cloud.api_key.trim().is_empty()
+                    {
+                        let note_path = m.note.path.clone();
+                        let cloud_cfg = self.cfg.cloud.clone();
+                        let shared = self.shared.clone();
+                        std::thread::spawn(move || {
+                            if let Ok(raw) = std::fs::read_to_string(&note_path) {
+                                match cloud::summarize_meeting(&raw, &cloud_cfg) {
+                                    Ok(summary) if !summary.trim().is_empty() => {
+                                        if notes::MeetingNote::append_summary(&note_path, &summary).is_ok() {
+                                            shared.notice(
+                                                NoticeKind::Success,
+                                                format!("Added AI summary to {rel}"),
+                                            );
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => eprintln!("[grim] meeting summary skipped: {e:#}"),
+                                }
+                            }
+                        });
                     }
                 } else {
                     self.meeting = Some(m);

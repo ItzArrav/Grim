@@ -127,6 +127,8 @@ pub struct DashboardApp {
     pub(super) dict_input: String,
     pub(super) snip_trigger: String,
     pub(super) snip_expansion: String,
+    pub(super) repl_wrong: String,
+    pub(super) repl_right: String,
 }
 
 /// Hands free pages back to the OS after the dashboard closes (the allocator keeps them otherwise).
@@ -294,6 +296,8 @@ impl DashboardApp {
             dict_input,
             snip_trigger: String::new(),
             snip_expansion: String::new(),
+            repl_wrong: String::new(),
+            repl_right: String::new(),
         }
     }
 

@@ -45,6 +45,10 @@ pub struct CloudConfig {
     pub url: String,
     pub model: String,
     pub api_key: String,
+    /// OpenAI-compatible `/chat/completions` endpoint used when `text.ai_polish` is enabled.
+    pub chat_url: String,
+    /// Chat model for optional text polish, rewrites, and meeting summaries.
+    pub chat_model: String,
 }
 
 impl Default for CloudConfig {
@@ -53,6 +57,8 @@ impl Default for CloudConfig {
             url: "https://api.groq.com/openai/v1/audio/transcriptions".into(),
             model: "whisper-large-v3-turbo".into(),
             api_key: String::new(),
+            chat_url: "https://api.groq.com/openai/v1/chat/completions".into(),
+            chat_model: "llama-3.3-70b-versatile".into(),
         }
     }
 }
@@ -187,6 +193,8 @@ pub struct TextConfig {
     pub voice_commands: bool,
     /// Adapt trailing punctuation to the focused app (Terminal, Chat, Browser, Docs).
     pub context_aware: bool,
+    /// Optional cloud LLM pass for grammar polish, "rewrite ..." voice commands, and meeting summaries.
+    pub ai_polish: bool,
 }
 
 impl Default for TextConfig {
@@ -200,6 +208,7 @@ impl Default for TextConfig {
             fillers: Vec::new(),
             voice_commands: true,
             context_aware: true,
+            ai_polish: false,
         }
     }
 }
@@ -297,6 +306,8 @@ mod tests {
         assert!(back.text.context_aware);
         assert!(back.text.dictionary.is_empty());
         assert!(back.text.snippets.is_empty());
+        assert!(!back.text.ai_polish);
+        assert_eq!(back.cloud.chat_model, "llama-3.3-70b-versatile");
         assert!(!back.autostart);
     }
 

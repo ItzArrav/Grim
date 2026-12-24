@@ -6,10 +6,37 @@ use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::config::AudioConfig;
 
 pub const TARGET_RATE: u32 = 16_000;
+
+struct LoopbackCapture {
+    stream: cpal::Stream,
+    samples: Arc<Mutex<Vec<f32>>>,
+    rate: u32,
+}
+
+impl LoopbackCapture {
+    fn drain_duration(&self, secs: f64) -> Vec<f32> {
+        let want = (secs * self.rate as f64).round() as usize;
+        let mut guard = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        let take = want.min(guard.len());
+        guard.drain(..take).collect()
+    }
+
+    fn take_remaining(self) -> (Vec<f32>, u32) {
+        let LoopbackCapture {
+            stream,
+            samples,
+            rate,
+        } = self;
+        drop(stream);
+        let mut guard = samples.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut *guard), rate)
+    }
+}
 
 pub struct Recording {
     stream: cpal::Stream,
@@ -17,6 +44,7 @@ pub struct Recording {
     rate: u32,
     level: Arc<AtomicU32>,
     total_captured: Arc<AtomicUsize>,
+    loopback: Option<LoopbackCapture>,
 }
 
 impl Recording {
@@ -25,7 +53,8 @@ impl Recording {
     }
 
     /// Drains a completed speech chunk when a natural pause (or `max_secs` cap) is reached.
-    /// Returns `(mono samples at device rate, device rate)`.
+    /// Returns `(mono samples, sample rate)`. When system audio loopback is active, returns mixed
+    /// 16 kHz mono audio directly.
     pub fn drain_chunk_if_ready(
         &self,
         min_secs: f32,
@@ -35,22 +64,43 @@ impl Recording {
         let mut guard = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         let split = find_chunk_split(&guard, self.rate, min_secs, max_secs, pause_ms)?;
         let chunk: Vec<f32> = guard.drain(..split).collect();
+        drop(guard);
+
+        if let Some(ref lb) = self.loopback {
+            let chunk_secs = chunk.len() as f64 / self.rate.max(1) as f64;
+            let mic_16k = resample_to_16k(&chunk, self.rate);
+            let lb_raw = lb.drain_duration(chunk_secs);
+            let lb_16k = resample_to_16k(&lb_raw, lb.rate);
+            return Some((mix_mono_16k(&mic_16k, &lb_16k), TARGET_RATE));
+        }
         Some((chunk, self.rate))
     }
 
-    /// Stops capture and returns (remaining mono samples at device rate, device rate).
+    /// Stops capture and returns (remaining mono samples, sample rate).
     pub fn stop(self) -> (Vec<f32>, u32) {
         let Recording {
             stream,
             samples,
             rate,
             level,
+            loopback,
             ..
         } = self;
         drop(stream);
         level.store(0.0f32.to_bits(), Ordering::Relaxed);
         let mut guard = samples.lock().unwrap_or_else(|e| e.into_inner());
         let data = std::mem::take(&mut *guard);
+        drop(guard);
+
+        if let Some(lb) = loopback {
+            let mic_16k = resample_to_16k(&data, rate);
+            let (lb_raw, lb_rate) = lb.take_remaining();
+            if lb_raw.is_empty() {
+                return (mic_16k, TARGET_RATE);
+            }
+            let lb_16k = resample_to_16k(&lb_raw, lb_rate);
+            return (mix_mono_16k(&mic_16k, &lb_16k), TARGET_RATE);
+        }
         (data, rate)
     }
 }
@@ -173,11 +223,114 @@ fn publish_level(level: &Arc<AtomicU32>, peak: f32) {
 }
 
 pub fn start(cfg: &AudioConfig, level: Arc<AtomicU32>) -> Result<Recording> {
-    let host = cpal::default_host();
-    let device = pick_device(&host, &cfg.device)?;
-    let supported = device
-        .default_input_config()
-        .context("reading default input config")?;
+    start_inner(cfg, level, false).map(|(rec, _)| rec)
+}
+
+/// Starts microphone capture plus best-effort WASAPI system-output loopback (for meetings so
+/// remote participants on speakers/headphones are also transcribed). Falls back cleanly to
+/// mic-only if an output loopback stream cannot be opened. Returns `(Recording, loopback_active)`.
+pub fn start_with_loopback(cfg: &AudioConfig, level: Arc<AtomicU32>) -> Result<(Recording, bool)> {
+    start_inner(cfg, level, true)
+}
+
+trait MonoSample: Copy + Send + 'static {
+    fn to_f32_norm(self) -> f32;
+}
+
+impl MonoSample for f32 {
+    #[inline]
+    fn to_f32_norm(self) -> f32 {
+        self
+    }
+}
+
+impl MonoSample for i16 {
+    #[inline]
+    fn to_f32_norm(self) -> f32 {
+        self as f32 / 32768.0
+    }
+}
+
+impl MonoSample for u16 {
+    #[inline]
+    fn to_f32_norm(self) -> f32 {
+        (self as f32 - 32768.0) / 32768.0
+    }
+}
+
+fn push_mono_frames<T: MonoSample>(
+    data: &[T],
+    channels: usize,
+    rate: u32,
+    max_mono: usize,
+    cap: &Arc<Mutex<Vec<f32>>>,
+    lvl: &Arc<AtomicU32>,
+    tot: &Arc<AtomicUsize>,
+    loopback_clock: Option<Instant>,
+) {
+    let mut already = tot.load(Ordering::Relaxed);
+    if already >= max_mono {
+        return;
+    }
+    let mut buf = match cap.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+
+    // WASAPI loopback pauses callbacks during silence; pad silence gaps so loopback stays
+    // time-aligned with microphone chunks.
+    if let Some(t0) = loopback_clock {
+        let frames = data.len() / channels.max(1);
+        let expected_end = ((t0.elapsed().as_secs_f64() * rate as f64) as usize).min(max_mono);
+        let expected_start = expected_end.saturating_sub(frames);
+        if expected_start > already + (rate as usize / 50) {
+            let pad = (expected_start - already).min(max_mono - already);
+            let new_len = buf.len() + pad;
+            buf.resize(new_len, 0.0);
+            already = tot.fetch_add(pad, Ordering::Relaxed) + pad;
+            if already >= max_mono {
+                return;
+            }
+        }
+    }
+
+    let room = max_mono - already;
+    let inv = 1.0 / channels as f32;
+    let mut peak = 0.0f32;
+    let mut pushed = 0usize;
+    for frame in data.chunks_exact(channels).take(room) {
+        let mut sum = 0.0f32;
+        for &v in frame {
+            sum += v.to_f32_norm();
+        }
+        let m = sum * inv;
+        if m.abs() > peak {
+            peak = m.abs();
+        }
+        buf.push(m);
+        pushed += 1;
+    }
+    tot.fetch_add(pushed, Ordering::Relaxed);
+    if loopback_clock.is_some() {
+        // Only boost the shared meter so remote voices show up without damping mic peaks.
+        let prev = f32::from_bits(lvl.load(Ordering::Relaxed));
+        if peak > prev {
+            lvl.store(peak.to_bits(), Ordering::Relaxed);
+        }
+    } else {
+        publish_level(lvl, peak);
+    }
+}
+
+fn open_mono_stream(
+    device: &cpal::Device,
+    supported: cpal::SupportedStreamConfig,
+    max_mono: usize,
+    samples: Arc<Mutex<Vec<f32>>>,
+    level: Arc<AtomicU32>,
+    total_captured: Arc<AtomicUsize>,
+    loopback_clock: Option<Instant>,
+) -> Result<(cpal::Stream, u32)> {
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
     let channels = config.channels as usize;
@@ -185,141 +338,133 @@ pub fn start(cfg: &AudioConfig, level: Arc<AtomicU32>) -> Result<Recording> {
     if channels == 0 || rate == 0 {
         bail!("device reported an invalid audio format");
     }
-
-    let max_mono = rate as usize * cfg.max_seconds.max(1) as usize;
-    let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(rate as usize * 8)));
-    let total_captured = Arc::new(AtomicUsize::new(0));
     let err_fn = |e| eprintln!("audio stream error: {e}");
-    level.store(0.0f32.to_bits(), Ordering::Relaxed);
-
     let stream = match format {
-        cpal::SampleFormat::F32 => {
-            let cap = samples.clone();
-            let lvl = level.clone();
-            let tot = total_captured.clone();
-            device.build_input_stream(
-                &config,
-                move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    let already = tot.load(Ordering::Relaxed);
-                    if already >= max_mono {
-                        return;
-                    }
-                    let room = max_mono - already;
-                    let mut buf = match cap.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    let inv = 1.0 / channels as f32;
-                    let mut peak = 0.0f32;
-                    let mut pushed = 0usize;
-                    for frame in data.chunks_exact(channels).take(room) {
-                        let mut sum = 0.0f32;
-                        for &v in frame {
-                            sum += v;
-                        }
-                        let m = sum * inv;
-                        if m.abs() > peak {
-                            peak = m.abs();
-                        }
-                        buf.push(m);
-                        pushed += 1;
-                    }
-                    tot.fetch_add(pushed, Ordering::Relaxed);
-                    publish_level(&lvl, peak);
-                },
-                err_fn,
-                None,
-            )
-        }
-        cpal::SampleFormat::I16 => {
-            let cap = samples.clone();
-            let lvl = level.clone();
-            let tot = total_captured.clone();
-            device.build_input_stream(
-                &config,
-                move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                    let already = tot.load(Ordering::Relaxed);
-                    if already >= max_mono {
-                        return;
-                    }
-                    let room = max_mono - already;
-                    let mut buf = match cap.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    let inv = 1.0 / (channels as f32 * 32768.0);
-                    let mut peak = 0.0f32;
-                    let mut pushed = 0usize;
-                    for frame in data.chunks_exact(channels).take(room) {
-                        let mut sum = 0.0f32;
-                        for &v in frame {
-                            sum += v as f32;
-                        }
-                        let m = sum * inv;
-                        if m.abs() > peak {
-                            peak = m.abs();
-                        }
-                        buf.push(m);
-                        pushed += 1;
-                    }
-                    tot.fetch_add(pushed, Ordering::Relaxed);
-                    publish_level(&lvl, peak);
-                },
-                err_fn,
-                None,
-            )
-        }
-        cpal::SampleFormat::U16 => {
-            let cap = samples.clone();
-            let lvl = level.clone();
-            let tot = total_captured.clone();
-            device.build_input_stream(
-                &config,
-                move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                    let already = tot.load(Ordering::Relaxed);
-                    if already >= max_mono {
-                        return;
-                    }
-                    let room = max_mono - already;
-                    let mut buf = match cap.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    let inv = 1.0 / (channels as f32 * 32768.0);
-                    let mut peak = 0.0f32;
-                    let mut pushed = 0usize;
-                    for frame in data.chunks_exact(channels).take(room) {
-                        let mut sum = 0.0f32;
-                        for &v in frame {
-                            sum += v as f32 - 32768.0;
-                        }
-                        let m = sum * inv;
-                        if m.abs() > peak {
-                            peak = m.abs();
-                        }
-                        buf.push(m);
-                        pushed += 1;
-                    }
-                    tot.fetch_add(pushed, Ordering::Relaxed);
-                    publish_level(&lvl, peak);
-                },
-                err_fn,
-                None,
-            )
-        }
+        cpal::SampleFormat::F32 => device.build_input_stream(
+            &config,
+            move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                push_mono_frames(data, channels, rate, max_mono, &samples, &level, &total_captured, loopback_clock);
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::I16 => device.build_input_stream(
+            &config,
+            move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                push_mono_frames(data, channels, rate, max_mono, &samples, &level, &total_captured, loopback_clock);
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::U16 => device.build_input_stream(
+            &config,
+            move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                push_mono_frames(data, channels, rate, max_mono, &samples, &level, &total_captured, loopback_clock);
+            },
+            err_fn,
+            None,
+        ),
         other => bail!("unsupported input sample format {other:?}"),
     }
     .context("opening input stream")?;
 
     stream.play().context("starting input stream")?;
+    Ok((stream, rate))
+}
 
-    Ok(Recording {
+fn start_loopback(
+    host: &cpal::Host,
+    max_seconds: u32,
+    level: Arc<AtomicU32>,
+) -> Result<LoopbackCapture> {
+    let out_dev = host
+        .default_output_device()
+        .ok_or_else(|| anyhow!("no default output device for loopback"))?;
+    let supported = out_dev
+        .default_output_config()
+        .context("reading default output config")?;
+    let rate = supported.sample_rate().0;
+    let max_mono = rate.max(1) as usize * max_seconds.max(1) as usize;
+    let samples = Arc::new(Mutex::new(Vec::with_capacity(rate.max(1) as usize * 8)));
+    let total = Arc::new(AtomicUsize::new(0));
+    let (stream, actual_rate) = open_mono_stream(
+        &out_dev,
+        supported,
+        max_mono,
+        samples.clone(),
+        level,
+        total,
+        Some(Instant::now()),
+    )?;
+    Ok(LoopbackCapture {
         stream,
         samples,
-        rate,
-        level,
-        total_captured,
+        rate: actual_rate,
     })
+}
+
+fn start_inner(
+    cfg: &AudioConfig,
+    level: Arc<AtomicU32>,
+    with_loopback: bool,
+) -> Result<(Recording, bool)> {
+    let host = cpal::default_host();
+    let device = pick_device(&host, &cfg.device)?;
+    let supported = device
+        .default_input_config()
+        .context("reading default input config")?;
+    let rate = supported.sample_rate().0;
+    let max_mono = rate.max(1) as usize * cfg.max_seconds.max(1) as usize;
+    let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(rate.max(1) as usize * 8)));
+    let total_captured = Arc::new(AtomicUsize::new(0));
+    level.store(0.0f32.to_bits(), Ordering::Relaxed);
+
+    let (stream, actual_rate) = open_mono_stream(
+        &device,
+        supported,
+        max_mono,
+        samples.clone(),
+        level.clone(),
+        total_captured.clone(),
+        None,
+    )?;
+
+    let loopback = if with_loopback {
+        match start_loopback(&host, cfg.max_seconds, level.clone()) {
+            Ok(lb) => Some(lb),
+            Err(err) => {
+                eprintln!("loopback unavailable (mic-only): {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let loopback_active = loopback.is_some();
+
+    Ok((
+        Recording {
+            stream,
+            samples,
+            rate: actual_rate,
+            level,
+            total_captured,
+            loopback,
+        },
+        loopback_active,
+    ))
+}
+
+/// Mixes microphone and system-loopback 16 kHz mono buffers cleanly into `[-1.0, 1.0]`.
+pub fn mix_mono_16k(mic: &[f32], loopback: &[f32]) -> Vec<f32> {
+    let len = mic.len().max(loopback.len());
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let m = mic.get(i).copied().unwrap_or(0.0);
+        let l = loopback.get(i).copied().unwrap_or(0.0);
+        out.push((m + l).clamp(-1.0, 1.0));
+    }
+    out
 }
 
 /// Cheap box-filter + linear interpolation resampler to 16 kHz mono.
@@ -450,5 +595,17 @@ mod tests {
         let buf = vec![0.1f32; rate * 24];
         let split = find_chunk_split(&buf, rate as u32, 10.0, 24.0, 440).unwrap();
         assert!(split >= rate * 20 && split <= rate * 24);
+    }
+
+    #[test]
+    fn mixes_mic_and_loopback_safely() {
+        let mic = vec![0.4, -0.6, 0.2];
+        let lb = vec![0.5, -0.6, 0.1, 0.3];
+        let mixed = mix_mono_16k(&mic, &lb);
+        assert_eq!(mixed.len(), 4);
+        assert!((mixed[0] - 0.9).abs() < 1e-5);
+        assert_eq!(mixed[1], -1.0);
+        assert!((mixed[2] - 0.3).abs() < 1e-5);
+        assert!((mixed[3] - 0.3).abs() < 1e-5);
     }
 }

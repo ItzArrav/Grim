@@ -93,4 +93,19 @@ impl MeetingNote {
         )?;
         Ok(())
     }
+
+    /// Appends a generated Markdown summary block at the end of an existing meeting note file.
+    pub fn append_summary(path: &Path, summary_md: &str) -> Result<()> {
+        let trimmed = summary_md.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        writeln!(file, "\n## AI Summary\n\n{trimmed}\n")?;
+        Ok(())
+    }
 }

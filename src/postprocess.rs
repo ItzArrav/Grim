@@ -91,6 +91,7 @@ pub fn clean(raw: &str, text_cfg: &TextConfig) -> String {
     text = dedup_repeated_clauses(&text);
     if text_cfg.voice_commands {
         text = apply_inline_edits(&text);
+        text = format_spoken_lists(&text);
     }
     if !text_cfg.snippets.is_empty() {
         text = expand_snippets(&text, &text_cfg.snippets);
@@ -625,11 +626,15 @@ fn apply_inline_edits(text: &str) -> String {
             .map(|w| split_word(w).1.to_ascii_lowercase())
             .unwrap_or_default();
 
-        // Mid-sentence self-corrections ("scratch that", "wait no", "actually no")
+        // Mid-sentence self-corrections ("scratch that", "wait no", "actually no", "or rather", "no wait")
         // drop the immediately preceding phrase back to the nearest comma/period (or <= 4 words).
         let is_correction = matches!(
             (c0.as_str(), c1.as_str()),
-            ("scratch", "that") | ("wait", "no") | ("actually", "no")
+            ("scratch", "that")
+                | ("wait", "no")
+                | ("actually", "no")
+                | ("or", "rather")
+                | ("no", "wait")
         );
         if is_correction && !out.is_empty() && i + 2 < words.len() {
             // Estimate replacement phrase length up to the next punctuation boundary (1..=4 words).
@@ -694,6 +699,275 @@ fn apply_inline_edits(text: &str) -> String {
         }
     }
     res.trim().to_string()
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(c) if c.is_ascii_lowercase() => {
+            let mut out = String::with_capacity(s.len());
+            out.push(c.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+            out
+        }
+        Some(_) => s.to_string(),
+    }
+}
+
+fn at_clause_boundary(tokens: &[&str], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = tokens[idx - 1];
+    if prev == "\n" || prev == "\n\n" || prev.ends_with('\n') {
+        return true;
+    }
+    let prev_core = split_word(prev).1.to_ascii_lowercase();
+    if matches!(
+        prev_core.as_str(),
+        "the" | "a" | "an" | "my" | "our" | "your" | "his" | "her" | "their" | "this" | "that" | "in" | "on" | "at" | "for"
+    ) {
+        return false;
+    }
+    matches!(prev.chars().last(), Some(',' | ';' | '.' | '!' | '?' | ':'))
+        || matches!(prev_core.as_str(), "and" | "then")
+}
+
+fn ordinal_word(core: &str) -> Option<usize> {
+    match core {
+        "first" => Some(1),
+        "second" => Some(2),
+        "third" => Some(3),
+        "fourth" => Some(4),
+        "fifth" => Some(5),
+        "sixth" => Some(6),
+        "seventh" => Some(7),
+        "eighth" => Some(8),
+        "ninth" => Some(9),
+        _ => None,
+    }
+}
+
+fn small_num_word(core: &str) -> Option<usize> {
+    match core {
+        "1" | "one" => Some(1),
+        "2" | "two" => Some(2),
+        "3" | "three" => Some(3),
+        "4" | "four" => Some(4),
+        "5" | "five" => Some(5),
+        "6" | "six" => Some(6),
+        "7" | "seven" => Some(7),
+        "8" | "eight" => Some(8),
+        "9" | "nine" => Some(9),
+        _ => None,
+    }
+}
+
+/// Converts spoken sequential cues ("first ... second ... third ...", "number one ... number two ...",
+/// or repeated "bullet ... bullet ...") into formatted multi-line lists when 2+ items match.
+fn format_spoken_lists(text: &str) -> String {
+    if text.trim().is_empty() {
+        return text.to_string();
+    }
+    let raw_tokens: Vec<&str> = text.split(' ').filter(|t| !t.is_empty()).collect();
+    if raw_tokens.len() < 4 {
+        return text.to_string();
+    }
+
+    #[derive(Clone, Copy)]
+    enum ListKind {
+        Numbered(usize),
+        Bullet,
+    }
+    struct Hit {
+        start: usize,
+        end: usize,
+        kind: ListKind,
+    }
+
+    // Try 1: "number one ... number two ..." / "point one ... point two ..."
+    let mut num_hits: Vec<Hit> = Vec::new();
+    let mut expected = 1usize;
+    let mut i = 0usize;
+    while i + 1 < raw_tokens.len() {
+        if at_clause_boundary(&raw_tokens, i) {
+            let c0 = split_word(raw_tokens[i]).1.to_ascii_lowercase();
+            let c1 = split_word(raw_tokens[i + 1]).1.to_ascii_lowercase();
+            if matches!(c0.as_str(), "number" | "point") && small_num_word(&c1) == Some(expected) {
+                num_hits.push(Hit {
+                    start: i,
+                    end: i + 2,
+                    kind: ListKind::Numbered(expected),
+                });
+                expected += 1;
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // Try 2: "first ... second ... third ..."
+    let mut ord_hits: Vec<Hit> = Vec::new();
+    if num_hits.len() < 2 {
+        let mut exp_ord = 1usize;
+        for (idx, tok) in raw_tokens.iter().enumerate() {
+            if !at_clause_boundary(&raw_tokens, idx) {
+                continue;
+            }
+            let c = split_word(tok).1.to_ascii_lowercase();
+            if ordinal_word(&c) == Some(exp_ord) {
+                let next_core = raw_tokens
+                    .get(idx + 1)
+                    .map(|t| split_word(t).1.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if exp_ord == 1 && next_core == "of" {
+                    continue;
+                }
+                ord_hits.push(Hit {
+                    start: idx,
+                    end: idx + 1,
+                    kind: ListKind::Numbered(exp_ord),
+                });
+                exp_ord += 1;
+            }
+        }
+    }
+
+    // Try 3: "bullet [point]? ... bullet [point]? ..."
+    let mut bullet_hits: Vec<Hit> = Vec::new();
+    if num_hits.len() < 2 && ord_hits.len() < 2 {
+        let mut j = 0usize;
+        while j < raw_tokens.len() {
+            if at_clause_boundary(&raw_tokens, j) {
+                let c0 = split_word(raw_tokens[j]).1.to_ascii_lowercase();
+                if c0 == "bullet" {
+                    let c1 = raw_tokens
+                        .get(j + 1)
+                        .map(|t| split_word(t).1.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let end = if c1 == "point" { j + 2 } else { j + 1 };
+                    bullet_hits.push(Hit {
+                        start: j,
+                        end,
+                        kind: ListKind::Bullet,
+                    });
+                    j = end;
+                    continue;
+                }
+            }
+            j += 1;
+        }
+    }
+
+    let hits = if num_hits.len() >= 2 {
+        num_hits
+    } else if ord_hits.len() >= 2 {
+        ord_hits
+    } else if bullet_hits.len() >= 2 {
+        bullet_hits
+    } else {
+        return text.to_string();
+    };
+
+    for w in 0..hits.len() {
+        let next_start = hits.get(w + 1).map(|h| h.start).unwrap_or(raw_tokens.len());
+        if hits[w].end >= next_start {
+            return text.to_string();
+        }
+    }
+
+    let mut out = String::with_capacity(text.len() + hits.len() * 4);
+    let intro_end = hits[0].start;
+    if intro_end > 0 {
+        let mut intro = raw_tokens[..intro_end].join(" ");
+        while intro.ends_with(',') || intro.ends_with(' ') {
+            intro.pop();
+        }
+        if !intro.is_empty() {
+            out.push_str(&intro);
+            if !intro.ends_with(':') && !intro.ends_with('.') && !intro.ends_with('\n') {
+                out.push(':');
+            }
+            out.push('\n');
+        }
+    }
+
+    for (k, hit) in hits.iter().enumerate() {
+        if k > 0 {
+            out.push('\n');
+        }
+        let body_end = hits.get(k + 1).map(|h| h.start).unwrap_or(raw_tokens.len());
+        let mut body = raw_tokens[hit.end..body_end].join(" ");
+        if k + 1 < hits.len() {
+            let trimmed = body.trim_end();
+            let stripped = trimmed
+                .strip_suffix(',')
+                .or_else(|| trimmed.strip_suffix(';'))
+                .unwrap_or(trimmed);
+            body = stripped.trim().to_string();
+        } else {
+            body = body.trim().to_string();
+        }
+        match hit.kind {
+            ListKind::Numbered(n) => {
+                out.push_str(&format!("{n}. {}", capitalize_first(&body)));
+            }
+            ListKind::Bullet => {
+                out.push_str(&format!("- {}", capitalize_first(&body)));
+            }
+        }
+    }
+    out
+}
+
+/// Detects an explicit spoken AI rewrite prefix ("rewrite formally ...", "make this concise ...",
+/// "make this a bullet list ...", "summarize this ...") for opt-in Cloud AI mode.
+pub fn parse_ai_instruction(text: &str) -> (Option<&'static str>, String) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return (None, String::new());
+    }
+    let spans = word_spans(trimmed);
+    let cores: Vec<String> = spans
+        .iter()
+        .map(|&(a, b)| split_word(&trimmed[a..b]).1.to_ascii_lowercase())
+        .collect();
+    let refs: Vec<&str> = cores.iter().map(|s| s.as_str()).collect();
+
+    let patterns: &[(&[&str], &'static str)] = &[
+        (&["rewrite", "formally"], "Rewrite formally and professionally"),
+        (&["make", "this", "formal"], "Rewrite formally and professionally"),
+        (&["make", "it", "formal"], "Rewrite formally and professionally"),
+        (&["rewrite", "casually"], "Rewrite in a friendly, casual tone"),
+        (&["make", "this", "casual"], "Rewrite in a friendly, casual tone"),
+        (&["make", "it", "casual"], "Rewrite in a friendly, casual tone"),
+        (&["make", "this", "concise"], "Make this concise and direct"),
+        (&["make", "it", "concise"], "Make this concise and direct"),
+        (&["shorten", "this"], "Make this concise and direct"),
+        (
+            &["make", "this", "a", "bullet", "list"],
+            "Format this as clean Markdown bullet points",
+        ),
+        (
+            &["turn", "this", "into", "bullets"],
+            "Format this as clean Markdown bullet points",
+        ),
+        (&["summarize", "this"], "Summarize concisely while keeping key points"),
+        (&["summarize", "that"], "Summarize concisely while keeping key points"),
+    ];
+
+    for (pat, inst) in patterns {
+        if refs.len() > pat.len() && &refs[..pat.len()] == *pat {
+            let cut = spans[pat.len()].0;
+            let body = trimmed[cut..].trim_start_matches(|c: char| matches!(c, ',' | ':' | ';' | '.' | ' '));
+            if !body.trim().is_empty() {
+                return (Some(*inst), body.trim().to_string());
+            }
+        }
+    }
+    (None, trimmed.to_string())
 }
 
 /// Expands spoken snippet triggers case-insensitively on word boundaries.
@@ -1347,5 +1621,49 @@ mod tests {
                 action: CommandAction::None,
             }
         );
+    }
+
+    #[test]
+    fn expands_inline_corrections_and_spoken_lists() {
+        assert_eq!(
+            clean("Meet at five or rather six.", &cfg(&[])),
+            "Meet at six."
+        );
+        assert_eq!(
+            clean("Tell John no wait Mike.", &cfg(&[])),
+            "Tell Mike."
+        );
+        assert_eq!(
+            clean(
+                "Today's plan, first check email, second review the PR, third ship.",
+                &cfg(&[]),
+            ),
+            "Today's plan:\n1. Check email\n2. Review the PR\n3. Ship."
+        );
+        assert_eq!(
+            clean("Number one test locally, number two push the tag.", &cfg(&[])),
+            "1. Test locally\n2. Push the tag."
+        );
+        assert_eq!(
+            clean("Bullet point milk, bullet point eggs, bullet point bread", &cfg(&[])),
+            "- Milk\n- Eggs\n- Bread"
+        );
+        let prose = "My first car was red, and my second car was blue.";
+        assert_eq!(clean(prose, &cfg(&[])), prose);
+    }
+
+    #[test]
+    fn parses_ai_rewrite_prefixes() {
+        let (inst, body) = parse_ai_instruction("Rewrite formally: hey can we move the call to 3?");
+        assert_eq!(inst, Some("Rewrite formally and professionally"));
+        assert_eq!(body, "hey can we move the call to 3?");
+
+        let (inst, body) = parse_ai_instruction("Make this a bullet list: milk eggs and bread");
+        assert_eq!(inst, Some("Format this as clean Markdown bullet points"));
+        assert_eq!(body, "milk eggs and bread");
+
+        let (inst, body) = parse_ai_instruction("Regular dictation without prefix");
+        assert_eq!(inst, None);
+        assert_eq!(body, "Regular dictation without prefix");
     }
 }

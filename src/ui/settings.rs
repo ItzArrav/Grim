@@ -15,6 +15,8 @@ use super::{DashboardApp, HEAD_H, HEAD_MB, PAD_TOP};
 
 const UNLOAD_SUB: &str =
     "Free the model after 10 minutes without dictation. First press is then ~0.2 s slower.";
+const AI_POLISH_SUB: &str =
+    "Optional cloud chat pass for grammar, rewrite commands, and meeting summaries (off by default).";
 const AUTOSTART_SUB: &str = "Start Grim silently in the tray when you sign in to Windows.";
 const WAV_SUB: &str = "Save every recording to clips/ for regression tests.";
 const RESTORE_SUB: &str = "Puts your previous clipboard text back ~200 ms after pasting.";
@@ -65,6 +67,7 @@ struct Metrics {
     left_total: f32,
     model_rows: Vec<f32>,
     unload_row_h: f32,
+    ai_row_h: f32,
     card_model_h: f32,
     device_row_h: f32,
     wav_row_h: f32,
@@ -120,6 +123,10 @@ impl DashboardApp {
             + 24.0
             + (self.draft.text.snippets.len() as f32 * 36.0)
             + 38.0
+            + 14.0
+            + 24.0
+            + (self.draft.text.replacements.len() as f32 * 36.0)
+            + 38.0
             + 16.0;
         let left_total = card1_h + 14.0 + card2_h + 14.0 + card3_h + 14.0 + card4_h;
 
@@ -134,16 +141,33 @@ impl DashboardApp {
         }
         let model_rows_h: f32 = model_rows.iter().sum();
         let unload_row_h = 9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(UNLOAD_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
-        // Engine switch + (when cloud) key / model / endpoint fields and a privacy note.
+        let ai_row_h = 9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(AI_POLISH_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
+        // Engine switch + optional cloud audio / AI chat fields and privacy note.
         let engine_block = 17.0 + 7.0 + 34.0 + 14.0;
+        let show_cloud_key = self.draft.model.engine == Engine::Cloud || self.draft.text.ai_polish;
+        let num_cloud_fields = usize::from(show_cloud_key)
+            + if self.draft.model.engine == Engine::Cloud { 2 } else { 0 }
+            + if self.draft.text.ai_polish { 2 } else { 0 };
         let cloud_note_h = 20.0 + para_height(p, ir - 45.0, &cloud_note_parts(), 17.6, -0.02);
-        let cloud_extra = if self.draft.model.engine == Engine::Cloud {
-            21.0 + (24.0 + 40.0) * 3.0 + 14.0 * 2.0 + 12.0 + cloud_note_h
+        let cloud_extra = if num_cloud_fields > 0 {
+            21.0 + (24.0 + 40.0) * num_cloud_fields as f32
+                + 14.0 * (num_cloud_fields - 1) as f32
+                + 12.0
+                + cloud_note_h
         } else {
             0.0
         };
-        let card_model_h =
-            18.0 + 36.0 + 14.0 + engine_block + model_rows_h + 21.0 + unload_row_h + cloud_extra + 16.0;
+        let card_model_h = 18.0
+            + 36.0
+            + 14.0
+            + engine_block
+            + model_rows_h
+            + 21.0
+            + unload_row_h
+            + 21.0
+            + ai_row_h
+            + cloud_extra
+            + 16.0;
 
         let device_row_h = 52.0;
         let wav_row_h = 9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(WAV_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
@@ -164,6 +188,7 @@ impl DashboardApp {
             left_total,
             model_rows,
             unload_row_h,
+            ai_row_h,
             card_model_h,
             device_row_h,
             wav_row_h,
@@ -615,60 +640,36 @@ impl DashboardApp {
 
         Self::field_label(&p, x, y, "Snippets (spoken trigger -> expanded text)");
         y += 24.0;
-        let mut remove_idx: Option<usize> = None;
-        for (i, (trig, exp)) in self.draft.text.snippets.iter().enumerate() {
-            let row = Rect::from_min_size(Pos2::new(x, y), Vec2::new(il, 32.0));
-            p.rect_filled(row, 8, ROW_HOVER);
-            let del_r = Rect::from_min_size(Pos2::new(row.right() - 28.0, row.top() + 2.0), Vec2::splat(28.0));
-            let del_resp = ui.interact(del_r, Id::unique(("snip_del", i)), Sense::click());
-            icons::draw(&p, Icon::X, del_r.center(), 13.0, if del_resp.hovered() { ROSE } else { INK_3 }, 1.7);
-            if clickable(del_resp, true).clicked() {
-                remove_idx = Some(i);
-            }
-            let summary = format!("{trig}  \u{2192}  {exp}");
-            truncated(
-                &p,
-                Pos2::new(row.left() + 10.0, row.center().y - 8.0),
-                (il - 42.0).max(40.0),
-                &summary,
-                f_reg(12.5),
-                INK_2,
-                -0.02,
-            );
-            y += 36.0;
-        }
-        if let Some(idx) = remove_idx {
-            self.draft.text.snippets.remove(idx);
-            self.draft_dirty = true;
-        }
-        let add_w = button_width(&p, "Add", None);
-        let trig_w = ((il - add_w - 16.0) * 0.38).max(80.0);
-        let exp_w = (il - add_w - 16.0 - trig_w).max(100.0);
-        text_field(
+        let (next_y, snip_dirty) = draw_pair_editor(
             ui,
-            Rect::from_min_size(Pos2::new(x, y), Vec2::new(trig_w, 38.0)),
+            &p,
+            x,
+            y,
+            il,
+            &mut self.draft.text.snippets,
             &mut self.snip_trigger,
-            Id::unique("snip_trig"),
-            false,
-            "my email",
-        );
-        text_field(
-            ui,
-            Rect::from_min_size(Pos2::new(x + trig_w + 8.0, y), Vec2::new(exp_w, 38.0)),
             &mut self.snip_expansion,
-            Id::unique("snip_exp"),
-            false,
+            "my email",
             "you@example.com",
+            "snip",
         );
-        let add_rect = Rect::from_min_size(Pos2::new(x + trig_w + 8.0 + exp_w + 8.0, y), Vec2::new(add_w, 38.0));
-        let can_add = !self.snip_trigger.trim().is_empty() && !self.snip_expansion.trim().is_empty();
-        if button(ui, add_rect, "Add", None, BtnKind::Secondary, can_add, "snip_add").clicked() {
-            self.draft.text.snippets.push((
-                self.snip_trigger.trim().to_string(),
-                self.snip_expansion.trim().to_string(),
-            ));
-            self.snip_trigger.clear();
-            self.snip_expansion.clear();
+        y = next_y + 14.0;
+        Self::field_label(&p, x, y, "Replacements (wrong word -> fixed word)");
+        y += 24.0;
+        let (_, repl_dirty) = draw_pair_editor(
+            ui,
+            &p,
+            x,
+            y,
+            il,
+            &mut self.draft.text.replacements,
+            &mut self.repl_wrong,
+            &mut self.repl_right,
+            "whisper flow",
+            "Wispr Flow",
+            "repl",
+        );
+        if snip_dirty || repl_dirty {
             self.draft_dirty = true;
         }
 
@@ -797,9 +798,48 @@ impl DashboardApp {
             self.draft_dirty = true;
         }
 
-        // cloud engine fields (only when Cloud is selected)
-        if self.draft.model.engine == Engine::Cloud {
-            y += m.unload_row_h + 10.0;
+        // optional AI text polish (Cloud) toggle
+        y += m.unload_row_h + 10.0;
+        p.line_segment(
+            [Pos2::new(rxi, y + 0.5), Pos2::new(rxi + ir, y + 0.5)],
+            Stroke::new(1.0, LINE_SOFT),
+        );
+        y += 11.0;
+        let row = Rect::from_min_size(Pos2::new(rxi, y), Vec2::new(ir, m.ai_row_h));
+        let rid = Id::unique("opt_ai_polish");
+        let resp = ui.interact(row, rid, Sense::click());
+        if resp.hovered() {
+            p.rect_filled(row, 10, ROW_HOVER);
+        }
+        tracked(
+            &p,
+            Pos2::new(row.left() + 2.0, row.top() + 9.0),
+            Align2::LEFT_TOP,
+            "AI text polish (Cloud)",
+            f_med(13.0),
+            INK,
+            -0.08,
+        );
+        let sg = layout_paragraph(
+            &p,
+            ir - 48.0,
+            Align::Min,
+            Some(16.5),
+            -0.02,
+            &[(AI_POLISH_SUB, f_reg(11.5), INK_3)],
+        );
+        paint_galley(&p, Pos2::new(row.left() + 2.0, row.top() + 27.0), sg);
+        let ai_on = self.draft.text.ai_polish;
+        let trect = Rect::from_center_size(Pos2::new(row.right() - 2.0 - 17.0, row.center().y), Vec2::new(34.0, 20.0));
+        paint_toggle(&ctx, &p, trect, ai_on, rid.with("tog"));
+        if clickable(resp, true).clicked() {
+            self.draft.text.ai_polish = !ai_on;
+            self.draft_dirty = true;
+        }
+
+        // cloud engine / AI polish fields
+        if self.draft.model.engine == Engine::Cloud || self.draft.text.ai_polish {
+            y += m.ai_row_h + 10.0;
             p.line_segment(
                 [Pos2::new(rxi, y + 0.5), Pos2::new(rxi + ir, y + 0.5)],
                 Stroke::new(1.0, LINE_SOFT),
@@ -821,8 +861,14 @@ impl DashboardApp {
             };
             let mut dirty = false;
             dirty |= field(&mut y, "API key", &mut self.draft.cloud.api_key, "cloud_key", true, "gsk_... (Groq) or sk-... (OpenAI)");
-            dirty |= field(&mut y, "Cloud model", &mut self.draft.cloud.model, "cloud_model", false, "whisper-large-v3");
-            dirty |= field(&mut y, "Endpoint", &mut self.draft.cloud.url, "cloud_url", false, "https://.../v1/audio/transcriptions");
+            if self.draft.model.engine == Engine::Cloud {
+                dirty |= field(&mut y, "Cloud model", &mut self.draft.cloud.model, "cloud_model", false, "whisper-large-v3");
+                dirty |= field(&mut y, "Endpoint", &mut self.draft.cloud.url, "cloud_url", false, "https://.../v1/audio/transcriptions");
+            }
+            if self.draft.text.ai_polish {
+                dirty |= field(&mut y, "Chat model", &mut self.draft.cloud.chat_model, "chat_model", false, "llama-3.3-70b-versatile");
+                dirty |= field(&mut y, "Chat endpoint", &mut self.draft.cloud.chat_url, "chat_url", false, "https://.../v1/chat/completions");
+            }
             if dirty {
                 self.draft_dirty = true;
             }
@@ -933,4 +979,74 @@ impl DashboardApp {
             self.draft_dirty = true;
         }
     }
+}
+
+fn draw_pair_editor(
+    ui: &mut Ui,
+    p: &Painter,
+    x: f32,
+    mut y: f32,
+    w: f32,
+    pairs: &mut Vec<(String, String)>,
+    left_buf: &mut String,
+    right_buf: &mut String,
+    left_hint: &str,
+    right_hint: &str,
+    id_prefix: &str,
+) -> (f32, bool) {
+    let mut changed = false;
+    let mut remove_idx: Option<usize> = None;
+    for (i, (lhs, rhs)) in pairs.iter().enumerate() {
+        let row = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, 32.0));
+        p.rect_filled(row, 8, ROW_HOVER);
+        let del_r = Rect::from_min_size(Pos2::new(row.right() - 28.0, row.top() + 2.0), Vec2::splat(28.0));
+        let del_resp = ui.interact(del_r, Id::unique((id_prefix, "del", i)), Sense::click());
+        icons::draw(p, Icon::X, del_r.center(), 13.0, if del_resp.hovered() { ROSE } else { INK_3 }, 1.7);
+        if clickable(del_resp, true).clicked() {
+            remove_idx = Some(i);
+        }
+        let summary = format!("{lhs}  \u{2192}  {rhs}");
+        truncated(
+            p,
+            Pos2::new(row.left() + 10.0, row.center().y - 8.0),
+            (w - 42.0).max(40.0),
+            &summary,
+            f_reg(12.5),
+            INK_2,
+            -0.02,
+        );
+        y += 36.0;
+    }
+    if let Some(idx) = remove_idx {
+        pairs.remove(idx);
+        changed = true;
+    }
+    let add_w = button_width(p, "Add", None);
+    let lhs_w = ((w - add_w - 16.0) * 0.38).max(80.0);
+    let rhs_w = (w - add_w - 16.0 - lhs_w).max(100.0);
+    text_field(
+        ui,
+        Rect::from_min_size(Pos2::new(x, y), Vec2::new(lhs_w, 38.0)),
+        left_buf,
+        Id::unique((id_prefix, "lhs")),
+        false,
+        left_hint,
+    );
+    text_field(
+        ui,
+        Rect::from_min_size(Pos2::new(x + lhs_w + 8.0, y), Vec2::new(rhs_w, 38.0)),
+        right_buf,
+        Id::unique((id_prefix, "rhs")),
+        false,
+        right_hint,
+    );
+    let add_rect = Rect::from_min_size(Pos2::new(x + lhs_w + 8.0 + rhs_w + 8.0, y), Vec2::new(add_w, 38.0));
+    let can_add = !left_buf.trim().is_empty() && !right_buf.trim().is_empty();
+    if button(ui, add_rect, "Add", None, BtnKind::Secondary, can_add, (id_prefix, "add")).clicked() {
+        pairs.push((left_buf.trim().to_string(), right_buf.trim().to_string()));
+        left_buf.clear();
+        right_buf.clear();
+        changed = true;
+    }
+    (y + 38.0, changed)
 }

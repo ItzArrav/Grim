@@ -1,6 +1,6 @@
-//! Optional cloud transcription: POSTs a 16 kHz mono WAV to an OpenAI-compatible
-//! `/audio/transcriptions` endpoint with `curl.exe` (shipped with Windows), so no HTTP stack is
-//! added to the binary. The API key is passed through curl's stdin config, never the command line.
+//! Optional cloud transcription & text polish: POSTs to OpenAI-compatible endpoints with
+//! `curl.exe` (shipped with Windows), so no HTTP stack is added to the binary. The API key is
+//! passed through curl's stdin config, never the command line.
 
 use anyhow::{bail, Context, Result};
 use std::io::Write;
@@ -100,4 +100,142 @@ fn request(path: &Path, cfg: &CloudConfig, language: &str) -> Result<(String, St
         .unwrap_or_default()
         .to_string();
     Ok((text, lang))
+}
+
+/// Optional cloud LLM pass over already-transcribed text (never audio) for grammar/homophone
+/// cleanup or explicit spoken rewrite instructions.
+pub fn polish_text(
+    text: &str,
+    instruction: Option<&str>,
+    profile_name: &str,
+    cfg: &CloudConfig,
+) -> Result<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let system = match instruction {
+        Some(inst) => format!(
+            "Transform the user's dictated text according to this instruction: {inst}. Context: active app category is {profile_name}. Preserve URLs and code identifiers verbatim. Return ONLY the final text with no quotes, markdown fences, or preamble."
+        ),
+        None => format!(
+            "Clean up this speech-to-text transcript for an app in the {profile_name} category: fix obvious homophones, punctuation, capitalization, and broken clauses while preserving the speaker's exact wording, tone, language, URLs, and code identifiers. Do NOT answer questions or add commentary. Return ONLY the cleaned text."
+        ),
+    };
+    let out = chat_completion(&system, trimmed, cfg, "15")?;
+    if out.is_empty() {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(out)
+    }
+}
+
+/// Summarizes a completed meeting note into Markdown bullet points and action items.
+pub fn summarize_meeting(transcript: &str, cfg: &CloudConfig) -> Result<String> {
+    let trimmed = transcript.trim();
+    if trimmed.is_empty() {
+        bail!("meeting transcript is empty");
+    }
+    // Keep the request bounded within standard chat context windows.
+    let mut slice = trimmed;
+    const MAX_BYTES: usize = 24_000;
+    if slice.len() > MAX_BYTES {
+        let mut start = slice.len() - MAX_BYTES;
+        while !slice.is_char_boundary(start) {
+            start += 1;
+        }
+        slice = &slice[start..];
+    }
+    let system = "Summarize this meeting transcript cleanly in Markdown using two headings: '### Summary' (3-5 concise bullets) and '### Action Items' (checkbox bullets, or '- None noted.'). Preserve names, numbers, and concrete decisions.";
+    chat_completion(system, slice, cfg, "45")
+}
+
+fn chat_completion(system: &str, user: &str, cfg: &CloudConfig, timeout_secs: &str) -> Result<String> {
+    let url = cfg.chat_url.trim();
+    if url.is_empty() {
+        bail!("[cloud] chat_url is empty");
+    }
+    let model = cfg.chat_model.trim();
+    if model.is_empty() {
+        bail!("[cloud] chat_model is empty");
+    }
+    let key = cfg.api_key.trim();
+    if key.is_empty() {
+        bail!("[cloud] api_key is empty");
+    }
+
+    let payload = serde_json::json!({
+        "model": model,
+        "temperature": 0.1,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user }
+        ]
+    });
+
+    let body_path = std::env::temp_dir().join(format!("grim-chat-{}.json", std::process::id()));
+    std::fs::write(&body_path, serde_json::to_vec(&payload)?)
+        .with_context(|| format!("writing {}", body_path.display()))?;
+    let res = post_json(url, &body_path, key, timeout_secs);
+    let _ = std::fs::remove_file(&body_path);
+    let body = res?;
+
+    let v: serde_json::Value =
+        serde_json::from_str(&body).context("cloud chat provider returned invalid JSON")?;
+    let content = v
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|t| t.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    Ok(content)
+}
+
+fn post_json(url: &str, body_path: &Path, api_key: &str, timeout_secs: &str) -> Result<String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-sS",
+        "--fail-with-body",
+        "--max-time",
+        timeout_secs,
+        "-K",
+        "-",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "--data-binary",
+    ])
+    .arg(format!("@{}", body_path.display()))
+    .arg(url);
+
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("starting curl (is it on PATH?)")?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        writeln!(stdin, "header = \"Authorization: Bearer {}\"", api_key)
+            .context("writing curl config")?;
+    }
+
+    let out = child.wait_with_output().context("waiting for curl")?;
+    if !out.status.success() {
+        let body = String::from_utf8_lossy(&out.stdout);
+        let err = String::from_utf8_lossy(&out.stderr);
+        let msg = if !err.trim().is_empty() {
+            err.trim().to_string()
+        } else if !body.trim().is_empty() {
+            body.trim().to_string()
+        } else {
+            format!("curl exited with {}", out.status)
+        };
+        bail!("{msg}");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }

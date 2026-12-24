@@ -1,51 +1,38 @@
-# Grim — low-memory dictation for Windows
+# Grim — low-memory GPU dictation for Windows
 
-Hold a key, talk (English, Hindi, or Hinglish), release, and the text lands in whatever app has focus.
-Local-only (whisper.cpp), no telemetry, no WebView, no async runtime. Built to idle at a few MB and
-burst CPU only for the second or two it takes to transcribe a clip.
+Hold a key, talk (English, Hindi, or Hinglish), release, and polished text lands cleanly in whatever app has focus.
+Local-first (`whisper.cpp`, CPU + Vulkan GPU), no Electron/WebView, no heavy local LLM, no telemetry. Built to idle around ~12 MB RAM in the tray while beating cloud dictation tools on responsiveness and privacy.
 
 ## Download
 
 **[Download Grim for Windows](https://github.com/ItzArrav/Grim/raw/main/dist/grim.exe)** - single `.exe`, no install. Just run it.
 
-The binary is committed at [dist/grim.exe](dist/grim.exe), so the link always serves the latest build
-in this repo. Put it in a folder you own (next to `grim.toml` and a `models` folder), or just run it
-and download models from the Models page. The file name stays `grim.exe` (Windows file names are
-conventionally lowercase); the app itself is **Grim**.
-
-> Status: **Phase 2** — dictation, tray icon, history and the on-demand dashboard work end to end.
-> See [Roadmap](#roadmap).
+The binary is committed at [dist/grim.exe](dist/grim.exe), so the link always serves the latest GPU-enabled (`whisper-rs/vulkan`) build. Put it in a folder you own (next to `grim.toml` and a `models` folder), or just run it and download models from the Models page.
 
 ## What it does today
 
-- Global hotkey via a low-level keyboard hook (`WH_KEYBOARD_LL`), configurable trigger and mode
-  (push-to-talk or toggle), Copilot key supported out of the box; rebindable live from the dashboard.
-- Lazy microphone capture (`cpal`), mono downmix, 16 kHz resample, too-short + silence clip filtering.
-- Lazy-loaded whisper model, one persistent context/state, single worker thread at below-normal priority;
-  the model can be swapped or unloaded after idle time without restarting.
-- **Optional cloud engine** for maximum accuracy on slow CPUs: any OpenAI-compatible
-  `/audio/transcriptions` endpoint (Groq's free tier by default), with the API key editable in Settings.
-- **Tray mic indication**: the tray icon gets an orange dot (and "listening" tooltip) while the
-  microphone is open, blue while transcribing, and the release build is a GUI app with no console.
-- Text injection: clipboard paste (with clipboard restore) or SendInput unicode typing.
-- Text cleanup: strips `[BLANK_AUDIO]`-style annotations and silence hallucinations, removes filler words ("um", "uh", "hmm", ...), literal replacements.
-- **Tray icon** (Open Grim / Start-stop dictation / Quit) and a **single instance**: launching `grim.exe`
-  again just opens the dashboard of the running copy.
-- **On-demand dashboard** (`--ui`, tray, or second launch): native `egui`/`eframe` window with
-  Dictation, History and Settings views; closing it frees its memory again.
-- **History + stats**: every dictation is appended to `history.jsonl` next to `grim.toml`
-  (words dictated, time saved, average response, search, copy, delete).
-- Optional WAV dump per clip (for building a test corpus), `--file` replay mode, `--list-devices`,
-  and `--sniff-keys` (prints the raw key chord your Copilot key sends, without swallowing it).
+- **Global hotkey (`WH_KEYBOARD_LL`) + UI fallback**: push-to-talk or toggle mode, Copilot key (`F23` / `Win+Shift+F23` / scan code `0x6E`) supported out of the box, live rebindable in Settings.
+- **Vulkan GPU acceleration + pause-based streaming chunks**: long dictations transcribe at pauses in the background (~8-14 s chunks) while you keep speaking, cutting post-release wait to ~1-2 s even with `large-v3-turbo-q5_0` + `beam_size = 5`.
+- **Voice commands & inline editing (100% local)**:
+  - **Immediate / delayed send**: say `"enter"`, `"send"`, `"send it"`, or `"send after 30 seconds"` / `"send in 2 minutes"` to deliver the text and press Enter immediately or after a countdown (with tray tooltip countdown and automatic focus protection).
+  - **Edit & selection commands**: `"undo that"`, `"delete that"`, `"scratch that"`, `"select all"`, `"copy that"`, `"cut that"`, `"paste that"`.
+  - **Mid-sentence self-corrections & formatting**: `"scratch that"`, `"wait no"`, `"actually no"`, `"or rather"`, `"no wait"` replace the preceding slip cleanly; `"new line"` / `"new paragraph"` insert breaks; `"first ... second ... third ..."`, `"number one ... number two ..."`, and `"bullet ... bullet ..."` format into multi-line lists.
+  - **Spoken links & loop deduplication**: converts `"github dot com"` / `"https colon slash slash ..."` into clean URLs and collapses Whisper repetition loops or doubled tail clauses.
+- **Cross-app context awareness**: detects the active window (`Chat`, `Terminal`, `Code`, `Browser`, `Document`) so shell commands and short chat messages don't get awkward trailing periods.
+- **Personal Dictionary, Snippets & Replacements**: custom terms/jargon bias Whisper's prompt, spoken triggers (`"my email"`) expand automatically, and wrong-word replacements (`whisper flow` -> `Wispr Flow`) run cleanly — all editable directly in Settings.
+- **Meeting Notetaker (Mic + WASAPI system audio loopback)**: capture live meetings with microphone + system audio loopback straight to timestamped Markdown under `notes/meeting-YYYY-MM-DD-HHMM.md` from the tray or dashboard.
+- **Optional Cloud engine & AI text polish (off by default)**: any OpenAI-compatible transcription (`/audio/transcriptions`) or chat (`/chat/completions`, Groq by default) endpoint for spoken rewrites (`"rewrite formally..."`, `"make this a bullet list..."`) and automatic meeting summaries — zero extra local RAM.
+- **Windows startup**: toggle **Launch at Windows login** (`HKCU\...\Run\Grim`) to start silently in the background tray without opening a window.
+- **Tray mic indication & single instance**: orange dot while listening, blue while transcribing/counting down, plus on-demand native `egui`/`eframe` dashboard (`Dictation`, `History`, `Models`, `Settings`).
 
 ## Quick start
 
 ```powershell
 . .\scripts\dev-env.ps1              # adds Rust, MinGW gcc, LLVM/libclang, CMake to PATH (this shell only)
-.\scripts\fetch-model.ps1            # downloads ggml-base-q5_1.bin (default)
+.\scripts\fetch-model.ps1            # downloads ggml-base-q5_1.bin (default; Large V3 Turbo also available in Models)
 cargo test
-cargo build --release
-.\target\release\grim.exe            # tray app: creates grim.toml on first run, then listens for the hotkey
+cargo build --release --features gpu # includes whisper.cpp Vulkan GPU backend (fallback to CPU is automatic)
+.\target\release\grim.exe            # tray app: creates grim.toml on first run, then listens silently
 .\target\release\grim.exe --ui       # opens the dashboard (same for a second launch while running)
 ```
 
@@ -93,6 +80,8 @@ Created automatically in the working directory (or pass `--config <path>`). Rela
 resolve against the config file's folder.
 
 ```toml
+autostart = false          # launch silently in tray on Windows sign-in (HKCU\...\Run\Grim)
+
 [hotkey]
 trigger = "copilot"        # copilot | right_ctrl | capslock | f13..f24 | pause | any combo e.g. "ctrl+alt+space"
 mode = "push_to_talk"      # push_to_talk (hold) | toggle (press to start, press again to stop)
@@ -101,16 +90,18 @@ mode = "push_to_talk"      # push_to_talk (hold) | toggle (press to start, press
 engine = "local"           # local (whisper.cpp here) | cloud (see [cloud])
 path = "models/ggml-base-q5_1.bin"
 language = "auto"          # auto | en | hi
-threads = 4                # 4 is the sweet spot; more threads barely help and steal CPU
+threads = 4                # 4 is a good default on laptops; 8 can help CPU-only runs
 unload_after_minutes = 0   # 0 = keep resident; >0 unloads the model after N idle minutes
-flash_attn = false         # true = ~25% less RAM but ~1.8x slower on CPU (measured)
-use_gpu = true             # use the GPU when the build supports it (falls back to CPU)
-beam_size = 5              # 1 = greedy (fastest); >1 = beam search, more accurate, ~13% slower
+flash_attn = false         # off by default (slower on Vulkan GPU builds)
+use_gpu = true             # use Vulkan GPU when built with `--features gpu` (falls back to CPU)
+beam_size = 5              # 5 protects accuracy and resists repetition loops
 
-[cloud]                    # only used when [model] engine = "cloud"
+[cloud]                    # only used when engine = "cloud" or text.ai_polish = true
 url = "https://api.groq.com/openai/v1/audio/transcriptions"
 model = "whisper-large-v3-turbo"
-api_key = ""               # Groq (free tier) or OpenAI key; stored in grim.toml, editable in Settings
+api_key = ""               # Groq or OpenAI key; stored in grim.toml, editable in Settings
+chat_url = "https://api.groq.com/openai/v1/chat/completions"
+chat_model = "llama-3.3-70b-versatile"
 
 [output]
 method = "paste"           # paste (clipboard + Ctrl+V) | type (SendInput unicode)
@@ -123,9 +114,14 @@ wav_dir = ""               # e.g. "clips" to dump every recording as 16 kHz WAV
 
 [text]
 initial_prompt = ""        # leave empty for auto language (see Hindi notes)
-replacements = []          # e.g. [["grimp", "grim"], ["whisper flow", "WhisperFlow"]]
+dictionary = []            # e.g. ["Wispr Flow", "AyuGram", "Vulkan"] (biased into prompt)
+snippets = []              # e.g. [["my email", "you@example.com"]]
+replacements = []          # e.g. [["whisper flow", "Wispr Flow"]]
 remove_fillers = true      # drop "um", "uh", "hmm", "ah", ... (English + Hindi)
 fillers = []               # extra whole words to drop, e.g. ["basically", "matlab"]
+voice_commands = true      # "enter", "send after X", edit shortcuts, inline edits, spoken lists
+context_aware = true       # strip trailing period in terminals / short chat messages
+ai_polish = false          # optional Cloud LLM cleanup / "rewrite ..." commands (off by default)
 ```
 
 ### Hotkey presets
@@ -227,61 +223,37 @@ so it never appears on a command line.
 - `paste` briefly replaces your clipboard and restores the previous **text** after ~200 ms; non-text
   clipboard contents (images/files) are not restored, and very slow apps may paste the old text.
   Use `method = "type"` if that matters.
-- No autostart yet — start `grim.exe` yourself (it then lives in the tray; release builds have no
-  console window).
-- Cloud mode needs internet and sends audio to the provider; it is off unless you enable it.
-- Cancel is available from the dashboard (Esc / the pill's ×) and the tray stop; there is no separate
-  global cancel chord yet (a press shorter than 0.35 s is still dropped, as are silent clips).
-- Toggle mode with silence detection (hands-free chunking) is Phase 5.
-- The dashboard is a native desktop window only: no web frontend, no remote control.
-- The real Copilot key + microphone path has not been exercised automatically (hooks ignore synthetic
-  input); test it by hand once: run `grim.exe`, hold the Copilot key in Notepad, speak, release.
+- Cloud transcription and optional Cloud AI polish require internet and an API key; both are off by default.
+- Android and Linux builds are not yet implemented (current hooks, SendInput, and WASAPI loopback target Windows).
+- Cancel is available from the dashboard (Esc / the pill's ×) and the tray stop; a press shorter than 0.35 s or silence-only audio is ignored.
+- The dashboard is a native desktop window only: no WebView or web backend.
 
 ## Architecture
 
 ```
 hotkey-hook thread (Win32 LL hook, message pump)      tray thread (tray-icon + msg pump)
-        │ HotkeyEvent::{Pressed,Released}                     │ AppCommand::{OpenUi,Toggle,Quit}
+        │ HotkeyEvent::{Pressed,Released}                     │ AppCommand::{OpenUi,Toggle,ToggleMeeting,Quit}
         ▼                                                    ▼
-main thread (orchestrator): owns cpal Recorder, mode state, config, history  ◄── AppCommand ── ui-manager thread
-        │ Vec<f32> 16 kHz mono via crossbeam channel                              (eframe dashboard,
-        ▼                                                                        created on demand)
-asr-worker thread (below-normal priority): owns WhisperContext + WhisperState, loads lazily
+main thread (orchestrator): cpal mic (+ WASAPI loopback), chunk splitter, delayed sends ◄── ui-manager thread
+        │ 16 kHz mono audio chunks via crossbeam channel                                     (eframe dashboard,
+        ▼                                                                                     created on demand)
+asr-worker thread (below-normal priority): WhisperContext (CPU / Vulkan GPU) or cloud upload
         │ Result<Transcript> via crossbeam channel
         ▼
-main thread: postprocess::clean → inject::deliver (paste / type) → history.jsonl
+main thread: postprocess::clean (fillers, loops, links, edits, lists, snippets)
+             → parse_command → [optional cloud::polish_text] → apply_context → inject::deliver / notes/
 ```
 
 The executable embeds `assets/grim.ico` (plus product/version info) via `build.rs` + `winresource`,
 so Explorer, the taskbar and Alt-Tab show the Grim mark. Regenerate the icon after changing the
 brand drawing with `grim.exe --export-icon assets/grim.ico`.
 
-Files: `src/main.rs` (orchestrator + CLI), `hotkey.rs` (hook + trigger parser), `audio.rs` (capture +
-resample + RMS + WAV loading), `asr.rs` (whisper engine + worker), `inject.rs`, `postprocess.rs`,
-`config.rs`, `history.rs` (JSONL history + stats), `foreground.rs` (active app name), `state.rs`
-(shared state between orchestrator/tray/UI), `tray.rs`, `icon.rs` (drawn brand mark), and
-`ui/` (`mod.rs` app + shell, `theme.rs` design tokens/widgets, `icons.rs` vector icons,
-`dictation.rs`, `history.rs`, `settings.rs`, `rows.rs`). Scripts: `dev-env.ps1`, `fetch-model.ps1`,
-`bench.ps1`, `capture-window.ps1` (dev screenshots), `fix-encoding.ps1` (keeps sources ASCII-only).
+Files: `src/main.rs` (orchestrator + CLI), `hotkey.rs` (hook + trigger parser), `audio.rs` (mic + WASAPI loopback + resample + chunk splitter), `asr.rs` (whisper engine + worker), `cloud.rs` (optional cloud STT & AI text polish), `inject.rs`, `postprocess.rs`, `notes.rs` (meeting notes Markdown writer), `autostart.rs` (Windows Run key), `config.rs`, `history.rs`, `foreground.rs`, `state.rs`, `tray.rs`, `icon.rs`, and `ui/` (`mod.rs`, `theme.rs`, `icons.rs`, `dictation.rs`, `history.rs`, `settings.rs`, `rows.rs`).
 
 ## Roadmap
 
-- **Phase 0–1 (done):** working dictation loop (hook → record → whisper → paste), config, unit tests,
-  `--file` replay benchmark with measured latency/memory baseline.
-- **Phase 2 (mostly done) — hardening:** tray icon + menu (Open Grim, Start/stop, Quit), on-demand
-  dashboard (Dictation/History/Settings), JSONL history + stats, `unload_after_minutes` honored,
-  single instance, Esc cancel from the UI. Still open: start at login, audio cue (short beep on
-  start/stop), elevate-at-logon option.
-- **Phase 3 — hotkey polish:** `--sniff-keys` verification mode (done), cancel key, Caps Lock LED /
-  beep feedback.
-- **Phase 4 — quality:** vocabulary prompt presets, Hindi romanization post-step, more artifact
-  filtering, regression fixtures from `wav_dir` clips, latency/RSS budget checks in CI.
-- **Phase 5 — grim all day + speed:** hands-free mode with VAD chunking and streaming partials; evaluate
-  faster engines (Moonshine, SenseVoice-small, streaming Zipformer via `sherpa-onnx`, or CTranslate2
-  int8) because `small` whisper is too slow on this CPU for "instant" Hindi dictation. Also try
-  `transcribe-cpp` (see below) for streaming Parakeet / Qwen3-ASR / Whisper turbo, optionally on Vulkan.
-- **Phase 6 — Flow extras (opt-in):** selection rewrite/summarize via cloud API or an unloaded local
-  LLM. Off by default because local LLMs cost gigabytes of RAM, which defeats the point of grim.
+- **Voice commands, smart cleanup, context & meetings (done):** immediate/delayed Enter, edit shortcuts, spoken links, loop/clause dedup, inline corrections & spoken lists, Personal Dictionary/Snippets/Replacements UI, per-app punctuation, Meeting Notetaker + WASAPI loopback, Windows auto-start, optional Cloud AI polish & meeting summaries.
+- **Next:** Android companion (IME + Accessibility / MediaProjection loopback) & Linux port (`evdev`/`ydotool` + PipeWire).
 
 
 ## Design budgets
