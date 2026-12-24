@@ -124,6 +124,8 @@ pub struct DashboardApp {
     /// Narrow window: stacked layout.
     pub(super) compact: bool,
     ui_hotkey_down: bool,
+    ui_mod_arm_at: Option<std::time::Instant>,
+    ui_paste_down: bool,
     pub(super) dict_input: String,
     pub(super) snip_trigger: String,
     pub(super) snip_expansion: String,
@@ -310,6 +312,8 @@ impl DashboardApp {
             ctx_ready: false,
             compact: false,
             ui_hotkey_down: false,
+            ui_mod_arm_at: None,
+            ui_paste_down: false,
             dict_input,
             snip_trigger: String::new(),
             snip_expansion: String::new(),
@@ -350,6 +354,9 @@ impl DashboardApp {
             self.draft = lock(&self.shared.config).clone();
             self.dict_input = self.draft.text.dictionary.join(", ");
             self.draft_dirty = false;
+            self.ui_hotkey_down = false;
+            self.ui_mod_arm_at = None;
+            self.ui_paste_down = false;
             self.model_name = self
                 .shared
                 .current_model()
@@ -402,8 +409,16 @@ impl DashboardApp {
         }
         self.was_recording = recording;
 
-        // Ctrl K focuses the search field of the current view.
-        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::K))
+        let hotkey_claimed_frame = if self.capturing {
+            self.handle_capture(ctx);
+            false
+        } else {
+            self.handle_ui_hotkey_fallback(ctx, recording)
+        };
+
+        // Ctrl K focuses the search field of the current view (unless it just fired the trigger).
+        if !hotkey_claimed_frame
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::K))
             && self.view != View::Settings
             && !self.capturing
         {
@@ -474,11 +489,6 @@ impl DashboardApp {
             }
         }
 
-        if self.capturing {
-            self.handle_capture(ctx);
-        } else {
-            self.handle_ui_hotkey_fallback(ctx, recording);
-        }
         if self.clear_armed_until > 0.0 && now > self.clear_armed_until {
             self.clear_armed_until = 0.0;
         }
@@ -530,48 +540,158 @@ impl DashboardApp {
     }
 
     /// Fallback when the dashboard window is focused and Windows delivered the trigger key
-    /// directly to winit instead of firing the low-level hook.
-    fn handle_ui_hotkey_fallback(&mut self, ctx: &Context, recording: bool) {
-        let live_trigger = lock(&self.shared.config).hotkey.trigger.clone();
-        let Ok(trig) = crate::hotkey::Trigger::parse(&live_trigger) else {
-            return;
+    /// directly to winit instead of firing the low-level hook. Works for Copilot (`F23`),
+    /// function/named keys, modifier+key combos, and modifier-only keys (`Right Ctrl`/`Right Alt`).
+    /// Returns `true` when this frame's trigger press should suppress UI shortcuts like `Ctrl+K`.
+    fn handle_ui_hotkey_fallback(&mut self, ctx: &Context, recording: bool) -> bool {
+        let cfg = lock(&self.shared.config).hotkey.clone();
+        let Ok(trig) = crate::hotkey::Trigger::parse(&cfg.trigger) else {
+            return false;
         };
-        if trig.main_vk != 0x86 {
-            return;
-        }
-        let mut focused = true;
-        let mut key_down = false;
+
         let mut actions: Vec<crate::hotkey::HotkeyEvent> = Vec::new();
-        let mut down = self.ui_hotkey_down;
-        ctx.input(|i| {
-            focused = i.focused;
-            key_down = i.key_down(Key::F23);
-            for ev in &i.events {
-                if let egui::Event::Key {
-                    key: Key::F23,
-                    pressed,
-                    repeat,
-                    ..
-                } = ev
-                {
-                    if *pressed && !*repeat && !down {
-                        down = true;
-                        actions.push(crate::hotkey::HotkeyEvent::Pressed);
-                    } else if !*pressed && down {
-                        down = false;
-                        actions.push(crate::hotkey::HotkeyEvent::Released);
+        let mut claimed = false;
+
+        // If the global hook already owns this key press, step aside so we never double-fire.
+        if crate::hotkey::hook_owns_trigger() {
+            self.ui_hotkey_down = false;
+            self.ui_mod_arm_at = None;
+        } else {
+            let mut down = self.ui_hotkey_down;
+            if let Some(ek) = vk_to_egui_key(trig.main_vk) {
+                self.ui_mod_arm_at = None;
+                let mut focused = true;
+                let mut key_down = false;
+                let win_down = crate::hotkey::win_mod_down();
+                ctx.input(|i| {
+                    focused = i.focused;
+                    key_down = i.key_down(ek);
+                    for ev in &i.events {
+                        if let egui::Event::Key {
+                            key,
+                            pressed,
+                            repeat,
+                            modifiers,
+                            ..
+                        } = ev
+                        {
+                            if *key != ek {
+                                continue;
+                            }
+                            if *pressed && !*repeat && !down {
+                                let mods_ok = crate::hotkey::egui_mods_match(
+                                    &trig,
+                                    modifiers.ctrl,
+                                    modifiers.alt,
+                                    modifiers.shift,
+                                    win_down,
+                                );
+                                if mods_ok {
+                                    down = true;
+                                    claimed = true;
+                                    actions.push(crate::hotkey::HotkeyEvent::Pressed);
+                                }
+                            } else if !*pressed && down {
+                                down = false;
+                                actions.push(crate::hotkey::HotkeyEvent::Released);
+                            }
+                        }
                     }
+                });
+                if down
+                    && (!focused
+                        || !key_down
+                        || (recording && !crate::hotkey::is_vk_down(trig.main_vk)))
+                {
+                    down = false;
+                    actions.push(crate::hotkey::HotkeyEvent::Released);
+                }
+            } else {
+                // Modifier-only trigger (e.g. Right Ctrl, Right Alt): egui does not emit Key events
+                // for left/right modifier keys, so poll OS state briefly once the hook doesn't own it.
+                let focused = ctx.input(|i| i.focused);
+                let phys_down = focused && crate::hotkey::trigger_is_down(&trig);
+                if down {
+                    if !phys_down {
+                        down = false;
+                        self.ui_mod_arm_at = None;
+                        actions.push(crate::hotkey::HotkeyEvent::Released);
+                    } else {
+                        ctx.request_repaint_after(Duration::from_millis(25));
+                    }
+                } else if phys_down {
+                    match self.ui_mod_arm_at {
+                        Some(t0) if t0.elapsed() >= Duration::from_millis(12) => {
+                            self.ui_mod_arm_at = None;
+                            down = true;
+                            actions.push(crate::hotkey::HotkeyEvent::Pressed);
+                            ctx.request_repaint_after(Duration::from_millis(25));
+                        }
+                        Some(_) => ctx.request_repaint_after(Duration::from_millis(12)),
+                        None => {
+                            self.ui_mod_arm_at = Some(std::time::Instant::now());
+                            ctx.request_repaint_after(Duration::from_millis(12));
+                        }
+                    }
+                } else {
+                    self.ui_mod_arm_at = None;
                 }
             }
-        });
-        if down && (!focused || !key_down || (recording && !crate::hotkey::is_vk_down(0x86))) {
-            down = false;
-            actions.push(crate::hotkey::HotkeyEvent::Released);
+            self.ui_hotkey_down = down;
         }
-        self.ui_hotkey_down = down;
+
+        // Secondary global Paste Last shortcut fallback when dashboard is focused.
+        if crate::hotkey::hook_owns_paste_last() {
+            self.ui_paste_down = false;
+        } else if let Ok(pl) = crate::hotkey::Trigger::parse(&cfg.paste_last) {
+            if let Some(pl_key) = vk_to_egui_key(pl.main_vk) {
+                let win_down = crate::hotkey::win_mod_down();
+                let mut pl_down = self.ui_paste_down;
+                let mut pl_key_down = false;
+                let mut focused = true;
+                ctx.input(|i| {
+                    focused = i.focused;
+                    pl_key_down = i.key_down(pl_key);
+                    for ev in &i.events {
+                        if let egui::Event::Key {
+                            key,
+                            pressed,
+                            repeat,
+                            modifiers,
+                            ..
+                        } = ev
+                        {
+                            if *key != pl_key {
+                                continue;
+                            }
+                            if *pressed && !*repeat && !pl_down {
+                                if crate::hotkey::egui_mods_match(
+                                    &pl,
+                                    modifiers.ctrl,
+                                    modifiers.alt,
+                                    modifiers.shift,
+                                    win_down,
+                                ) {
+                                    pl_down = true;
+                                    actions.push(crate::hotkey::HotkeyEvent::PasteLast);
+                                }
+                            } else if !*pressed {
+                                pl_down = false;
+                            }
+                        }
+                    }
+                });
+                if pl_down && (!focused || !pl_key_down) {
+                    pl_down = false;
+                }
+                self.ui_paste_down = pl_down;
+            }
+        }
+
         for ev in actions {
             let _ = self.shared.app_tx.send(AppCommand::Hotkey(ev));
         }
+        claimed
     }
 
     fn handle_capture(&mut self, ctx: &Context) {
@@ -600,6 +720,9 @@ impl DashboardApp {
                     }
                     if modifiers.shift {
                         parts.push("shift");
+                    }
+                    if crate::hotkey::win_mod_down() {
+                        parts.push("win");
                     }
                     parts.push(&name);
                     let combo = parts.join("+");
@@ -1565,6 +1688,85 @@ fn egui_key_name(key: Key) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn vk_to_egui_key(vk: u32) -> Option<Key> {
+    Some(match vk {
+        0x30 => Key::Num0,
+        0x31 => Key::Num1,
+        0x32 => Key::Num2,
+        0x33 => Key::Num3,
+        0x34 => Key::Num4,
+        0x35 => Key::Num5,
+        0x36 => Key::Num6,
+        0x37 => Key::Num7,
+        0x38 => Key::Num8,
+        0x39 => Key::Num9,
+        0x41 => Key::A,
+        0x42 => Key::B,
+        0x43 => Key::C,
+        0x44 => Key::D,
+        0x45 => Key::E,
+        0x46 => Key::F,
+        0x47 => Key::G,
+        0x48 => Key::H,
+        0x49 => Key::I,
+        0x4A => Key::J,
+        0x4B => Key::K,
+        0x4C => Key::L,
+        0x4D => Key::M,
+        0x4E => Key::N,
+        0x4F => Key::O,
+        0x50 => Key::P,
+        0x51 => Key::Q,
+        0x52 => Key::R,
+        0x53 => Key::S,
+        0x54 => Key::T,
+        0x55 => Key::U,
+        0x56 => Key::V,
+        0x57 => Key::W,
+        0x58 => Key::X,
+        0x59 => Key::Y,
+        0x5A => Key::Z,
+        0x70 => Key::F1,
+        0x71 => Key::F2,
+        0x72 => Key::F3,
+        0x73 => Key::F4,
+        0x74 => Key::F5,
+        0x75 => Key::F6,
+        0x76 => Key::F7,
+        0x77 => Key::F8,
+        0x78 => Key::F9,
+        0x79 => Key::F10,
+        0x7A => Key::F11,
+        0x7B => Key::F12,
+        0x7C => Key::F13,
+        0x7D => Key::F14,
+        0x7E => Key::F15,
+        0x7F => Key::F16,
+        0x80 => Key::F17,
+        0x81 => Key::F18,
+        0x82 => Key::F19,
+        0x83 => Key::F20,
+        0x84 => Key::F21,
+        0x85 => Key::F22,
+        0x86 => Key::F23,
+        0x87 => Key::F24,
+        0x20 => Key::Space,
+        0x0D => Key::Enter,
+        0x09 => Key::Tab,
+        0x1B => Key::Escape,
+        0x13 => Key::Pause,
+        0x91 => Key::ScrollLock,
+        0x14 => Key::CapsLock,
+        0x2D => Key::Insert,
+        0x2E => Key::Delete,
+        0x24 => Key::Home,
+        0x23 => Key::End,
+        0x21 => Key::PageUp,
+        0x22 => Key::PageDown,
+        _ => return None,
+    })
 }
 
 /// Counts entries whose local day label is "Today".

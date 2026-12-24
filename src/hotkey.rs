@@ -11,7 +11,7 @@ use crossbeam_channel::Sender;
 use std::cell::Cell;
 #[cfg(windows)]
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 
@@ -253,6 +253,8 @@ fn key_vk(name: &str) -> Option<u32> {
 static ACTIVE_TRIGGER: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_PASTE_LAST: AtomicU64 = AtomicU64::new(0);
 static TRIGGER_GEN: AtomicU64 = AtomicU64::new(0);
+static HOOK_MAIN_OWNED: AtomicBool = AtomicBool::new(false);
+static HOOK_PASTE_OWNED: AtomicBool = AtomicBool::new(false);
 static EVENTS: OnceLock<Sender<HotkeyEvent>> = OnceLock::new();
 
 const IGNORE_MODS_BIT: u32 = 1 << 31;
@@ -376,6 +378,59 @@ fn linux_code_to_vk(code: u16) -> Option<u32> {
     None
 }
 
+/// True while the global hook owns an active trigger press (prevents UI fallback double-firing).
+pub fn hook_owns_trigger() -> bool {
+    HOOK_MAIN_OWNED.load(Ordering::Acquire)
+}
+
+/// True while the global hook owns an active Paste Last press.
+pub fn hook_owns_paste_last() -> bool {
+    HOOK_PASTE_OWNED.load(Ordering::Acquire)
+}
+
+/// True when either Windows/Super modifier key is physically held right now.
+pub fn win_mod_down() -> bool {
+    #[cfg(windows)]
+    {
+        is_vk_down(VK_LWIN) || is_vk_down(VK_RWIN)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Checks whether `trigger`'s main key and required modifiers are currently physically down.
+pub fn trigger_is_down(trigger: &Trigger) -> bool {
+    #[cfg(windows)]
+    {
+        is_vk_down(trigger.main_vk) && trigger.matches_mods(current_mods(trigger))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = trigger;
+        false
+    }
+}
+
+/// Compares `Trigger`'s modifier requirements against boolean modifier flags from the UI.
+pub fn egui_mods_match(trigger: &Trigger, ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
+    let mut m = 0u32;
+    if shift {
+        m |= MOD_SHIFT;
+    }
+    if ctrl {
+        m |= MOD_CTRL;
+    }
+    if alt {
+        m |= MOD_ALT;
+    }
+    if win {
+        m |= MOD_WIN;
+    }
+    trigger.matches_mods(m)
+}
+
 #[cfg(windows)]
 pub fn is_vk_down(vk: u32) -> bool {
     // SAFETY: GetAsyncKeyState has no preconditions.
@@ -444,6 +499,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         let prev_gen = SEEN_GEN.with(|g| g.replace(gen));
         if gen != prev_gen {
             let was_down = MAIN_DOWN.with(|c| c.replace(false));
+            HOOK_MAIN_OWNED.store(false, Ordering::Release);
             if was_down {
                 if let Some(tx) = EVENTS.get() {
                     let _ = tx.send(HotkeyEvent::Released);
@@ -471,6 +527,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     let mods_ok = trigger.ignore_mods || trigger.matches_mods(current_mods(&trigger));
                     if mods_ok {
                         MAIN_DOWN.with(|c| c.set(true));
+                        HOOK_MAIN_OWNED.store(true, Ordering::Release);
                         if let Some(tx) = EVENTS.get() {
                             let _ = tx.send(HotkeyEvent::Pressed);
                         }
@@ -481,6 +538,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     // Always release an owned key even if the up event carries an injected flag,
                     // so MAIN_DOWN can never get stuck true.
                     MAIN_DOWN.with(|c| c.set(false));
+                    HOOK_MAIN_OWNED.store(false, Ordering::Release);
                     if let Some(tx) = EVENTS.get() {
                         let _ = tx.send(HotkeyEvent::Released);
                     }
@@ -495,12 +553,14 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 let held = PASTE_DOWN.with(|c| c.get());
                 if is_down_ev && !injected && !held && pl.matches_mods(current_mods(&pl)) {
                     PASTE_DOWN.with(|c| c.set(true));
+                    HOOK_PASTE_OWNED.store(true, Ordering::Release);
                     if let Some(tx) = EVENTS.get() {
                         let _ = tx.send(HotkeyEvent::PasteLast);
                     }
                     return 1;
                 } else if is_up_ev && held {
                     PASTE_DOWN.with(|c| c.set(false));
+                    HOOK_PASTE_OWNED.store(false, Ordering::Release);
                     return 1;
                 }
             }
@@ -784,11 +844,13 @@ mod linux_evdev {
                                 if tr.ignore_mods || tr.matches_mods(mods_eff) {
                                     main_held = true;
                                     LINUX_MAIN_HELD.store(true, Ordering::Release);
+                                    HOOK_MAIN_OWNED.store(true, Ordering::Release);
                                     let _ = tx.send(HotkeyEvent::Pressed);
                                 }
                             } else if !down && main_held {
                                 main_held = false;
                                 LINUX_MAIN_HELD.store(false, Ordering::Release);
+                                HOOK_MAIN_OWNED.store(false, Ordering::Release);
                                 let _ = tx.send(HotkeyEvent::Released);
                             }
                         }
@@ -1040,5 +1102,20 @@ mod tests {
         assert_eq!(vk_to_linux_code(VK_SPACE), Some(57));
         assert_eq!(vk_to_linux_code(b'A' as u32), Some(30));
         assert_eq!(vk_to_linux_code(b'Z' as u32), Some(44));
+    }
+
+    #[test]
+    fn egui_mods_match_checks_all_custom_combos() {
+        let combo = Trigger::parse("ctrl+alt+v").unwrap();
+        assert!(egui_mods_match(&combo, true, true, false, false));
+        assert!(!egui_mods_match(&combo, true, false, false, false));
+        assert!(!egui_mods_match(&combo, true, true, true, false));
+
+        let copilot = Trigger::parse("copilot").unwrap();
+        assert!(egui_mods_match(&copilot, false, false, true, true));
+
+        let single = Trigger::parse("f24").unwrap();
+        assert!(egui_mods_match(&single, false, false, false, false));
+        assert!(!egui_mods_match(&single, true, false, false, false));
     }
 }
