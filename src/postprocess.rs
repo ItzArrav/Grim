@@ -2,7 +2,28 @@
 //! silence hallucinations, drop filler words, apply user replacements.
 //! No LLM, no allocations beyond the string.
 
+use std::time::Duration;
+
 use crate::config::TextConfig;
+use crate::foreground::AppProfile;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandAction {
+    None,
+    SendNow,
+    SendAfter(Duration),
+    UndoLast,
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCommand {
+    pub text: String,
+    pub action: CommandAction,
+}
 
 /// Whole-utterance hallucinations whisper produces on silence or noise.
 const HALLUCINATIONS: &[&str] = &[
@@ -65,6 +86,15 @@ pub fn clean(raw: &str, text_cfg: &TextConfig) -> String {
     }
 
     text = fix_grim_name(&text);
+    text = collapse_word_loops(&text);
+    text = normalize_links(&text);
+    text = dedup_repeated_clauses(&text);
+    if text_cfg.voice_commands {
+        text = apply_inline_edits(&text);
+    }
+    if !text_cfg.snippets.is_empty() {
+        text = expand_snippets(&text, &text_cfg.snippets);
+    }
     for (from, to) in &text_cfg.replacements {
         if !from.is_empty() {
             text = text.replace(from.as_str(), to.as_str());
@@ -273,6 +303,711 @@ fn fix_grim_name(text: &str) -> String {
     out
 }
 
+/// Collapses whisper's trailing hallucination loops (3+ consecutive identical 1..=6 word
+/// phrases like "Enter. Enter. Enter." or "Send in one minute. Send in one minute. ...") down to one.
+fn collapse_word_loops(text: &str) -> String {
+    let mut words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
+    for phrase_len in 1..=6 {
+        if words.len() < phrase_len * 3 {
+            continue;
+        }
+        let mut out: Vec<&str> = Vec::with_capacity(words.len());
+        let mut i = 0;
+        while i < words.len() {
+            if i + phrase_len * 3 <= words.len() {
+                let pat: Vec<String> = words[i..i + phrase_len]
+                    .iter()
+                    .map(|w| split_word(w).1.to_lowercase())
+                    .collect();
+                if pat.iter().all(|c| !c.is_empty()) {
+                    let mut j = i + phrase_len;
+                    while j + phrase_len <= words.len()
+                        && words[j..j + phrase_len]
+                            .iter()
+                            .enumerate()
+                            .all(|(k, w)| split_word(w).1.to_lowercase() == pat[k])
+                    {
+                        j += phrase_len;
+                    }
+                    if j - i >= phrase_len * 3 {
+                        out.extend_from_slice(&words[i..i + phrase_len]);
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            out.push(words[i]);
+            i += 1;
+        }
+        words = out;
+    }
+    words.join(" ")
+}
+
+// ------------------------------- spoken links -------------------------------
+
+const TLDS: &[&str] = &[
+    "com", "org", "net", "io", "dev", "ai", "app", "co", "in", "edu", "gov", "me", "gg", "tv",
+    "xyz", "uk", "us", "ca", "de", "fr", "jp", "au", "tech", "cloud", "store", "online", "site",
+    "info", "biz",
+];
+
+fn is_domain_label(core: &str) -> bool {
+    !core.is_empty()
+        && core
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+fn is_tld(core: &str) -> bool {
+    TLDS.contains(&core.to_ascii_lowercase().as_str())
+}
+
+fn is_dotted_domain_token(s: &str) -> Option<(String, &str)> {
+    let (pre, core, post) = split_word(s);
+    if !pre.is_empty() || core.is_empty() || !core.contains('.') {
+        return None;
+    }
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() < 2 || !parts.iter().all(|p| is_domain_label(p)) {
+        return None;
+    }
+    let valid_tld = is_tld(parts.last().unwrap())
+        || (parts.len() >= 3
+            && matches!(parts[parts.len() - 2].to_ascii_lowercase().as_str(), "co" | "com" | "org" | "ac" | "gov")
+            && parts.last().unwrap().len() == 2);
+    valid_tld.then(|| (core.to_ascii_lowercase(), post))
+}
+
+/// Converts spoken URLs/domains like "GitHub, dot com" -> "github.com",
+/// "docs dot github dot com slash en" -> "docs.github.com/en",
+/// "https colon slash slash github dot com" -> "https://github.com",
+/// and cleans already-dotted domains like "Google.com." -> "google.com".
+fn normalize_links(text: &str) -> String {
+    let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        return text.to_string();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        // Optional scheme: "http(s) colon slash slash <next>"
+        let mut scheme_prefix = String::new();
+        let mut cur = i;
+        if cur + 4 < words.len() {
+            let w0 = split_word(words[cur]).1.to_ascii_lowercase();
+            let w1 = split_word(words[cur + 1]).1.to_ascii_lowercase();
+            let w2 = split_word(words[cur + 2]).1.to_ascii_lowercase();
+            let w3 = split_word(words[cur + 3]).1.to_ascii_lowercase();
+            if matches!(w0.as_str(), "http" | "https")
+                && w1 == "colon"
+                && w2 == "slash"
+                && w3 == "slash"
+            {
+                scheme_prefix = format!("{w0}://");
+                cur += 4;
+            }
+        }
+
+        // Check "<label> (dot <label> | .<label>)+ " ending at a known TLD (or ".co.<cc>").
+        let (pre0, core0, _) = split_word(words[cur]);
+        if is_domain_label(core0) && cur + 1 < words.len() {
+            let mut labels: Vec<String> = vec![core0.to_ascii_lowercase()];
+            let mut j = cur + 1;
+            let mut last_post = "";
+            while j < words.len() {
+                let (p_j, c_j, post_j) = split_word(words[j]);
+                if p_j == "." && is_domain_label(c_j) {
+                    labels.push(c_j.to_ascii_lowercase());
+                    last_post = post_j;
+                    j += 1;
+                    continue;
+                }
+                if j + 1 < words.len() && p_j.is_empty() && c_j.eq_ignore_ascii_case("dot") {
+                    let (nxt_pre, nxt_core, nxt_post) = split_word(words[j + 1]);
+                    if nxt_pre.is_empty() && is_domain_label(nxt_core) {
+                        labels.push(nxt_core.to_ascii_lowercase());
+                        last_post = nxt_post;
+                        j += 2;
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            let valid_tld = labels.len() >= 2
+                && (is_tld(labels.last().unwrap())
+                    || (labels.len() >= 3
+                        && matches!(labels[labels.len() - 2].as_str(), "co" | "com" | "org" | "ac" | "gov")
+                        && labels.last().unwrap().len() == 2));
+
+            if valid_tld {
+                let mut url = format!("{pre0}{scheme_prefix}{}", labels.join("."));
+                // Optional trailing port: "colon 8080"
+                if j + 1 < words.len()
+                    && last_post.is_empty()
+                    && split_word(words[j]).1.eq_ignore_ascii_case("colon")
+                {
+                    let (_, port_core, port_post) = split_word(words[j + 1]);
+                    if !port_core.is_empty() && port_core.chars().all(|c| c.is_ascii_digit()) {
+                        url.push(':');
+                        url.push_str(port_core);
+                        last_post = port_post;
+                        j += 2;
+                    }
+                }
+                // Optional path segments immediately after the domain: "slash foo slash bar"
+                while j + 1 < words.len()
+                    && last_post.is_empty()
+                    && split_word(words[j]).1.eq_ignore_ascii_case("slash")
+                {
+                    let (_, seg_core, seg_post) = split_word(words[j + 1]);
+                    if !is_domain_label(seg_core) {
+                        break;
+                    }
+                    url.push('/');
+                    url.push_str(&seg_core.to_ascii_lowercase());
+                    last_post = seg_post;
+                    j += 2;
+                }
+                url.push_str(last_post);
+                out.push(url);
+                i = j;
+                continue;
+            }
+        }
+
+        // Already-dotted domain (e.g. "YouTube.com," or "Google.com.") -> lowercase domain.
+        if let Some((dom, post)) = is_dotted_domain_token(words[cur]) {
+            let mut url = format!("{scheme_prefix}{dom}");
+            let mut j = cur + 1;
+            let mut last_post = post;
+            while j + 1 < words.len()
+                && last_post.is_empty()
+                && split_word(words[j]).1.eq_ignore_ascii_case("slash")
+            {
+                let (_, seg_core, seg_post) = split_word(words[j + 1]);
+                if !is_domain_label(seg_core) {
+                    break;
+                }
+                url.push('/');
+                url.push_str(&seg_core.to_ascii_lowercase());
+                last_post = seg_post;
+                j += 2;
+            }
+            url.push_str(last_post);
+            out.push(url);
+            i = j;
+            continue;
+        }
+
+        // "localhost colon 3000"
+        if cur + 2 < words.len() {
+            let (pre0, core0, _) = split_word(words[cur]);
+            let (_, c1, _) = split_word(words[cur + 1]);
+            let (_, port, port_post) = split_word(words[cur + 2]);
+            if core0.eq_ignore_ascii_case("localhost")
+                && c1.eq_ignore_ascii_case("colon")
+                && !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
+            {
+                out.push(format!("{pre0}localhost:{port}{port_post}"));
+                i = cur + 3;
+                continue;
+            }
+        }
+
+        out.push(words[i].to_string());
+        i += 1;
+    }
+
+    // If the entire utterance is just one URL/domain, drop Whisper's trailing sentence period
+    // ("Google.com." -> "google.com") so browser address bars receive a clean URL.
+    if out.len() == 1 && is_dotted_domain_token(&out[0]).is_some() && out[0].ends_with('.') {
+        out[0].pop();
+    }
+    out.join(" ")
+}
+
+fn split_clauses(text: &str) -> Vec<&str> {
+    let mut clauses = Vec::new();
+    let mut start = 0usize;
+    for (i, ch) in text.char_indices() {
+        if matches!(ch, '.' | '!' | '?') {
+            // Keep dots inside domains/numbers like "youtube.com" or "0.2.0" together.
+            let next_char = text[i + ch.len_utf8()..].chars().next();
+            let boundary = match next_char {
+                None => true,
+                Some(c) if c.is_whitespace() => true,
+                _ => false,
+            };
+            if boundary {
+                let end = i + ch.len_utf8();
+                let slice = text[start..end].trim();
+                if !slice.is_empty() {
+                    clauses.push(slice);
+                }
+                start = end;
+            }
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        clauses.push(tail);
+    }
+    clauses
+}
+
+fn clause_words(clause: &str) -> Vec<String> {
+    clause
+        .split_whitespace()
+        .map(|w| split_word(w).1.to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Collapses repeated clauses and trailing Whisper echoes
+/// (e.g. "YouTube.com, enter. YouTube.com" -> "YouTube.com, enter.")
+/// before `parse_command` runs so trailing commands land at the very end.
+fn dedup_repeated_clauses(text: &str) -> String {
+    let clauses = split_clauses(text);
+    if clauses.len() < 2 {
+        return text.to_string();
+    }
+    let mut kept: Vec<&str> = Vec::with_capacity(clauses.len());
+    let mut kept_words: Vec<Vec<String>> = Vec::with_capacity(clauses.len());
+    for (idx, &clause) in clauses.iter().enumerate() {
+        let cw = clause_words(clause);
+        if cw.is_empty() {
+            continue;
+        }
+        // Drop consecutive identical clauses ("Hello. Hello." -> "Hello.").
+        if let Some(prev) = kept_words.last() {
+            if *prev == cw {
+                continue;
+            }
+        }
+        // Drop a short trailing echo at the very end that repeats an earlier clause or its
+        // opening prefix (e.g. "youtube.com, enter. youtube.com" -> "youtube.com, enter.").
+        let is_last = idx + 1 == clauses.len();
+        if is_last && cw.len() <= 3 {
+            let echoes_prev = kept_words.iter().rev().take(2).any(|prev| {
+                prev.len() >= cw.len() && prev[..cw.len()] == cw[..]
+            });
+            if echoes_prev {
+                continue;
+            }
+        }
+        kept.push(clause);
+        kept_words.push(cw);
+    }
+    let mut joined = kept.join(" ");
+    // Re-apply single-URL trailing-period cleanup if dedup collapsed down to one URL clause.
+    if !joined.contains(' ') && is_dotted_domain_token(&joined).is_some() && joined.ends_with('.') {
+        joined.pop();
+    }
+    joined
+}
+
+/// Applies inline formatting cues ("new line", "new paragraph") and mid-sentence
+/// "scratch that" self-corrections.
+fn apply_inline_edits(text: &str) -> String {
+    let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
+    if words.len() < 2 {
+        return text.to_string();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let c0 = split_word(words[i]).1.to_ascii_lowercase();
+        let c1 = words
+            .get(i + 1)
+            .map(|w| split_word(w).1.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        // Mid-sentence self-corrections ("scratch that", "wait no", "actually no")
+        // drop the immediately preceding phrase back to the nearest comma/period (or <= 4 words).
+        let is_correction = matches!(
+            (c0.as_str(), c1.as_str()),
+            ("scratch", "that") | ("wait", "no") | ("actually", "no")
+        );
+        if is_correction && !out.is_empty() && i + 2 < words.len() {
+            // Estimate replacement phrase length up to the next punctuation boundary (1..=4 words).
+            let mut repl_len = 0usize;
+            for w in &words[i + 2..] {
+                repl_len += 1;
+                if matches!(w.chars().last(), Some(',' | ';' | '.' | '!' | '?')) || repl_len >= 4 {
+                    break;
+                }
+            }
+            let max_drop = repl_len.clamp(1, 4);
+            let mut dropped = 0usize;
+            while let Some(prev) = out.last() {
+                if prev == "\n"
+                    || prev == "\n\n"
+                    || matches!(prev.chars().last(), Some('.' | '!' | '?'))
+                {
+                    break;
+                }
+                let had_comma = prev.ends_with(',') || prev.ends_with(';');
+                if had_comma && dropped > 0 {
+                    break;
+                }
+                if dropped >= max_drop {
+                    break;
+                }
+                out.pop();
+                dropped += 1;
+            }
+            i += 2;
+            continue;
+        }
+
+        if matches!(c0.as_str(), "new" | "next") && matches!(c1.as_str(), "line" | "paragraph") {
+            let nl = if c1 == "paragraph" { "\n\n" } else { "\n" };
+            if let Some(prev) = out.last_mut() {
+                if prev.ends_with(',') {
+                    prev.pop();
+                }
+            }
+            out.push(nl.to_string());
+            i += 2;
+            continue;
+        }
+
+        out.push(words[i].to_string());
+        i += 1;
+    }
+
+    let mut res = String::with_capacity(text.len());
+    let mut at_line_start = true;
+    for tok in out {
+        if tok == "\n" || tok == "\n\n" {
+            res.push_str(&tok);
+            at_line_start = true;
+        } else {
+            if !at_line_start {
+                res.push(' ');
+            }
+            res.push_str(&tok);
+            at_line_start = false;
+        }
+    }
+    res.trim().to_string()
+}
+
+/// Expands spoken snippet triggers case-insensitively on word boundaries.
+fn expand_snippets(text: &str, snippets: &[(String, String)]) -> String {
+    let mut current = text.to_string();
+    for (trigger, expansion) in snippets {
+        let trig_words: Vec<String> = trigger
+            .split_whitespace()
+            .map(|w| split_word(w).1.to_lowercase())
+            .filter(|w| !w.is_empty())
+            .collect();
+        if trig_words.is_empty() || expansion.trim().is_empty() {
+            continue;
+        }
+        let lines: Vec<&str> = current.split('\n').collect();
+        let mut new_lines = Vec::with_capacity(lines.len());
+        for line in lines {
+            let words: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
+            let mut out: Vec<String> = Vec::with_capacity(words.len());
+            let mut i = 0;
+            while i < words.len() {
+                if i + trig_words.len() <= words.len()
+                    && words[i..i + trig_words.len()]
+                        .iter()
+                        .enumerate()
+                        .all(|(k, w)| split_word(w).1.to_lowercase() == trig_words[k])
+                {
+                    let (pre, _, _) = split_word(words[i]);
+                    let (_, _, post) = split_word(words[i + trig_words.len() - 1]);
+                    out.push(format!("{pre}{}{post}", expansion.trim()));
+                    i += trig_words.len();
+                } else {
+                    out.push(words[i].to_string());
+                    i += 1;
+                }
+            }
+            new_lines.push(out.join(" "));
+        }
+        current = new_lines.join("\n");
+    }
+    current
+}
+
+/// Adapts trailing punctuation to the target app (Terminal commands & single-line Chat
+/// messages skip the stiff trailing period; multi-sentence prose and Docs keep it).
+pub fn apply_context(text: &str, profile: AppProfile) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return trimmed.to_string();
+    }
+    match profile {
+        AppProfile::Terminal => {
+            if trimmed.ends_with('.') && !trimmed.ends_with("..") {
+                let without = &trimmed[..trimmed.len() - 1];
+                if !without.contains(". ") {
+                    return without.to_string();
+                }
+            }
+            trimmed.to_string()
+        }
+        AppProfile::Chat | AppProfile::Browser => {
+            if trimmed.ends_with('.')
+                && !trimmed.ends_with("..")
+                && trimmed.split_whitespace().count() <= 12
+            {
+                let without = &trimmed[..trimmed.len() - 1];
+                if !without.contains(". ") {
+                    return without.to_string();
+                }
+            }
+            trimmed.to_string()
+        }
+        AppProfile::Code | AppProfile::Document => trimmed.to_string(),
+    }
+}
+
+// ----------------------------- voice commands ------------------------------
+
+fn unit_seconds(word: &str) -> Option<u64> {
+    match word {
+        "s" | "sec" | "secs" | "second" | "seconds" => Some(1),
+        "m" | "min" | "mins" | "minute" | "minutes" => Some(60),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Some(3600),
+        _ => None,
+    }
+}
+
+fn number_word(word: &str) -> Option<u64> {
+    match word {
+        "a" | "an" | "one" => Some(1),
+        "two" => Some(2),
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        "seven" => Some(7),
+        "eight" => Some(8),
+        "nine" => Some(9),
+        "ten" => Some(10),
+        "eleven" => Some(11),
+        "twelve" => Some(12),
+        "thirteen" => Some(13),
+        "fourteen" => Some(14),
+        "fifteen" => Some(15),
+        "sixteen" => Some(16),
+        "seventeen" => Some(17),
+        "eighteen" => Some(18),
+        "nineteen" => Some(19),
+        "twenty" => Some(20),
+        "thirty" => Some(30),
+        "forty" | "fourty" => Some(40),
+        "fifty" => Some(50),
+        "sixty" => Some(60),
+        "seventy" => Some(70),
+        "eighty" => Some(80),
+        "ninety" => Some(90),
+        _ => None,
+    }
+}
+
+fn parse_number_tokens(tokens: &[&str]) -> Option<(u64, usize)> {
+    let last = *tokens.last()?;
+    if let Ok(n) = last.parse::<u64>() {
+        return (n > 0).then_some((n, 1));
+    }
+    if let Some((a, b)) = last.split_once('-') {
+        if let (Some(tens), Some(ones)) = (number_word(a), number_word(b)) {
+            if tens >= 20 && tens % 10 == 0 && (1..=9).contains(&ones) {
+                return Some((tens + ones, 1));
+            }
+        }
+    }
+    if tokens.len() >= 2 {
+        let prev = tokens[tokens.len() - 2];
+        if let (Some(tens), Some(ones)) = (number_word(prev), number_word(last)) {
+            if tens >= 20 && tens % 10 == 0 && (1..=9).contains(&ones) {
+                return Some((tens + ones, 2));
+            }
+        }
+    }
+    number_word(last).map(|n| (n, 1))
+}
+
+fn word_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(st) = start.take() {
+                spans.push((st, i));
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(st) = start {
+        spans.push((st, s.len()));
+    }
+    spans
+}
+
+fn trim_cmd_prefix(prefix: &str) -> String {
+    let mut s = prefix.trim_end();
+    loop {
+        let trimmed = s.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '-') || c.is_whitespace());
+        if trimmed.len() == s.len() {
+            return trimmed.to_string();
+        }
+        s = trimmed;
+    }
+}
+
+fn match_delayed_tail(core_refs: &[&str]) -> Option<(usize, Duration)> {
+    let n = core_refs.len();
+    if n < 3 {
+        return None;
+    }
+    let mult = unit_seconds(core_refs[n - 1])?;
+    let before_unit = &core_refs[..n - 1];
+    let (secs, num_used) = if mult == 60
+        && before_unit.len() >= 2
+        && before_unit[before_unit.len() - 2] == "half"
+        && matches!(before_unit[before_unit.len() - 1], "a" | "an")
+    {
+        (30, 2)
+    } else if mult == 60 && before_unit.last() == Some(&"half") {
+        (30, 1)
+    } else {
+        let (val, used) = parse_number_tokens(before_unit)?;
+        (val.saturating_mul(mult), used)
+    };
+    if !(1..=3600).contains(&secs) || n <= 1 + num_used {
+        return None;
+    }
+    let before_num_idx = n - 1 - num_used - 1;
+    // Allow optional "after" / "in" connector (whisper sometimes drops "in", e.g. "send one minute").
+    let after_verb_end = if matches!(core_refs[before_num_idx], "after" | "in") {
+        if before_num_idx == 0 {
+            return None;
+        }
+        before_num_idx
+    } else {
+        before_num_idx + 1
+    };
+    let verb_start = if after_verb_end >= 2
+        && matches!(core_refs[after_verb_end - 2], "press" | "hit")
+        && core_refs[after_verb_end - 1] == "enter"
+    {
+        Some(after_verb_end - 2)
+    } else if after_verb_end >= 1 && matches!(core_refs[after_verb_end - 1], "send" | "enter") {
+        Some(after_verb_end - 1)
+    } else {
+        None
+    }?;
+    Some((verb_start, Duration::from_secs(secs)))
+}
+
+/// Detects trailing dictation commands like "enter", "send", or "send after 30 seconds".
+pub fn parse_command(text: &str) -> ParsedCommand {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return ParsedCommand {
+            text: String::new(),
+            action: CommandAction::None,
+        };
+    }
+
+    let spans = word_spans(trimmed);
+    let cores: Vec<String> = spans
+        .iter()
+        .map(|&(a, b)| split_word(&trimmed[a..b]).1.to_lowercase())
+        .collect();
+    let core_refs: Vec<&str> = cores.iter().map(|s| s.as_str()).collect();
+    let n = core_refs.len();
+
+    // 0) Standalone edit/selection commands (only when the utterance IS the command).
+    let standalone_action = match core_refs.as_slice() {
+        ["undo"] | ["undo", "that"] | ["delete", "that"] | ["scratch", "that"] => {
+            Some(CommandAction::UndoLast)
+        }
+        ["select", "all"] => Some(CommandAction::SelectAll),
+        ["copy", "that"] | ["copy", "all"] => Some(CommandAction::Copy),
+        ["cut", "that"] => Some(CommandAction::Cut),
+        ["paste", "that"] => Some(CommandAction::Paste),
+        _ => None,
+    };
+    if let Some(action) = standalone_action {
+        return ParsedCommand {
+            text: String::new(),
+            action,
+        };
+    }
+
+    // 1) Delayed send: "... [send|enter|press enter|hit enter] [after|in]? <duration>"
+    if let Some((mut cut_idx, dur)) = match_delayed_tail(&core_refs) {
+        while let Some((prev_cut, prev_dur)) = match_delayed_tail(&core_refs[..cut_idx]) {
+            if prev_dur != dur {
+                break;
+            }
+            cut_idx = prev_cut;
+        }
+        let cut_byte = spans[cut_idx].0;
+        let mut prefix = trim_cmd_prefix(&trimmed[..cut_byte]);
+        if !prefix.contains(' ') && is_dotted_domain_token(&prefix).is_some() && prefix.ends_with('.') {
+            prefix.pop();
+        }
+        return ParsedCommand {
+            text: prefix,
+            action: CommandAction::SendAfter(dur),
+        };
+    }
+
+    // 2) Immediate send: "... [press enter | hit enter | send it | send now | enter | send]"
+    // Also accept common ASR variants ("inter", Devanagari enter/send).
+    const ENTER_DEV: &str = "\u{90f}\u{902}\u{91f}\u{930}";
+    const SEND_DEV: &str = "\u{938}\u{947}\u{902}\u{921}";
+    let is_enter_word = |w: &str| matches!(w, "enter" | "inter" | ENTER_DEV);
+    let is_send_word = |w: &str| matches!(w, "send" | SEND_DEV);
+
+    let cut_idx = if n >= 2
+        && ((matches!(core_refs[n - 2], "press" | "hit") && is_enter_word(core_refs[n - 1]))
+            || (is_send_word(core_refs[n - 2]) && matches!(core_refs[n - 1], "it" | "now")))
+    {
+        Some(n - 2)
+    } else if n >= 1 && (is_enter_word(core_refs[n - 1]) || is_send_word(core_refs[n - 1])) {
+        Some(n - 1)
+    } else {
+        None
+    };
+
+    if let Some(mut idx) = cut_idx {
+        while idx > 0 && is_enter_word(core_refs[idx]) && is_enter_word(core_refs[idx - 1]) {
+            idx -= 1;
+        }
+        while idx > 0 && is_send_word(core_refs[idx]) && is_send_word(core_refs[idx - 1]) {
+            idx -= 1;
+        }
+        let cut_byte = spans[idx].0;
+        let mut prefix = trim_cmd_prefix(&trimmed[..cut_byte]);
+        if !prefix.contains(' ') && is_dotted_domain_token(&prefix).is_some() && prefix.ends_with('.') {
+            prefix.pop();
+        }
+        return ParsedCommand {
+            text: prefix,
+            action: CommandAction::SendNow,
+        };
+    }
+
+    ParsedCommand {
+        text: trimmed.to_string(),
+        action: CommandAction::None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,5 +1099,253 @@ mod tests {
             ..TextConfig::default()
         };
         assert_eq!(clean("it is basically done", &extra), "it is done");
+    }
+
+    #[test]
+    fn parses_immediate_voice_commands() {
+        assert_eq!(
+            parse_command("Hello Grim enter"),
+            ParsedCommand {
+                text: "Hello Grim".into(),
+                action: CommandAction::SendNow,
+            }
+        );
+        assert_eq!(
+            parse_command("Hello Grim, press enter."),
+            ParsedCommand {
+                text: "Hello Grim".into(),
+                action: CommandAction::SendNow,
+            }
+        );
+        assert_eq!(
+            parse_command("How are you? Send."),
+            ParsedCommand {
+                text: "How are you?".into(),
+                action: CommandAction::SendNow,
+            }
+        );
+        assert_eq!(
+            parse_command("Enter."),
+            ParsedCommand {
+                text: String::new(),
+                action: CommandAction::SendNow,
+            }
+        );
+        assert_eq!(
+            parse_command("He's inter."),
+            ParsedCommand {
+                text: "He's".into(),
+                action: CommandAction::SendNow,
+            }
+        );
+        assert_eq!(
+            parse_command("Hello \u{90f}\u{902}\u{91f}\u{930}"),
+            ParsedCommand {
+                text: "Hello".into(),
+                action: CommandAction::SendNow,
+            }
+        );
+        let cleaned = clean(
+            "This text is written by Grim. Enter. Enter. Enter. Enter. Enter.",
+            &cfg(&[]),
+        );
+        assert_eq!(cleaned, "This text is written by Grim. Enter.");
+        assert_eq!(
+            parse_command(&cleaned),
+            ParsedCommand {
+                text: "This text is written by Grim.".into(),
+                action: CommandAction::SendNow,
+            }
+        );
+        // 2x emphasis is preserved outside commands, 3+ loops collapse
+        assert_eq!(clean("no no", &cfg(&[])), "no no");
+        assert_eq!(clean("Don. Don. Don. Don.", &cfg(&[])), "Don.");
+    }
+
+    #[test]
+    fn normalizes_spoken_links() {
+        let c = cfg(&[]);
+        assert_eq!(clean("GitHub, dot com", &c), "github.com");
+        assert_eq!(clean("YouTube, .com", &c), "youtube.com");
+        assert_eq!(clean("Google.com.", &c), "google.com");
+        assert_eq!(clean("open YouTube, dot com.", &c), "open youtube.com.");
+        assert_eq!(
+            clean("YouTube.com slash feed", &c),
+            "youtube.com/feed"
+        );
+        assert_eq!(
+            clean("docs dot github dot com slash en", &c),
+            "docs.github.com/en"
+        );
+        assert_eq!(
+            clean("https colon slash slash github dot com", &c),
+            "https://github.com"
+        );
+        assert_eq!(clean("google dot co dot in", &c), "google.co.in");
+        assert_eq!(clean("localhost colon 3000", &c), "localhost:3000");
+        // non-TLD "dot" in normal prose stays untouched
+        assert_eq!(clean("put a dot on the page", &c), "put a dot on the page");
+        // link + command works end-to-end
+        let cleaned = clean("GitHub, dot com, enter.", &c);
+        assert_eq!(
+            parse_command(&cleaned),
+            ParsedCommand {
+                text: "github.com".into(),
+                action: CommandAction::SendNow,
+            }
+        );
+        let cleaned_yt = clean("YouTube.com, enter.", &c);
+        assert_eq!(
+            parse_command(&cleaned_yt),
+            ParsedCommand {
+                text: "youtube.com".into(),
+                action: CommandAction::SendNow,
+            }
+        );
+        // Trailing echo after command is deduplicated before command parsing
+        let echoed_yt = clean("YouTube.com, enter. YouTube.com", &c);
+        assert_eq!(echoed_yt, "youtube.com, enter.");
+        assert_eq!(
+            parse_command(&echoed_yt),
+            ParsedCommand {
+                text: "youtube.com".into(),
+                action: CommandAction::SendNow,
+            }
+        );
+        let echoed_split = clean("YouTube.com. Enter. YouTube.com", &c);
+        assert_eq!(
+            parse_command(&echoed_split),
+            ParsedCommand {
+                text: "youtube.com".into(),
+                action: CommandAction::SendNow,
+            }
+        );
+        assert_eq!(
+            clean("I checked GitHub. GitHub is down.", &c),
+            "I checked GitHub. GitHub is down."
+        );
+    }
+
+    #[test]
+    fn parses_edit_and_context_features() {
+        let c = cfg(&[]);
+        assert_eq!(clean("Line one new line line two", &c), "Line one\nline two");
+        assert_eq!(
+            clean("Para one new paragraph para two", &c),
+            "Para one\n\npara two"
+        );
+        assert_eq!(
+            clean("Meet Monday, scratch that, Tuesday", &c),
+            "Meet Tuesday"
+        );
+        assert_eq!(
+            clean("Meet at 4 PM, wait no, 3 PM", &c),
+            "Meet at 3 PM"
+        );
+        assert_eq!(
+            clean("We ship Friday, actually no, Monday", &c),
+            "We ship Monday"
+        );
+        let with_snip = TextConfig {
+            snippets: vec![
+                ("my email".into(), "arrav@example.com".into()),
+                ("my github".into(), "https://github.com/ItzArrav".into()),
+            ],
+            ..TextConfig::default()
+        };
+        assert_eq!(
+            clean("Send it to my email.", &with_snip),
+            "Send it to arrav@example.com."
+        );
+        assert_eq!(clean("Check my GitHub", &with_snip), "Check https://github.com/ItzArrav");
+        assert_eq!(
+            parse_command("undo that."),
+            ParsedCommand {
+                text: String::new(),
+                action: CommandAction::UndoLast,
+            }
+        );
+        assert_eq!(
+            parse_command("select all"),
+            ParsedCommand {
+                text: String::new(),
+                action: CommandAction::SelectAll,
+            }
+        );
+        assert_eq!(apply_context("git status.", AppProfile::Terminal), "git status");
+        assert_eq!(apply_context("On my way.", AppProfile::Chat), "On my way");
+        assert_eq!(
+            apply_context("First line. Second line.", AppProfile::Chat),
+            "First line. Second line."
+        );
+        assert_eq!(apply_context("On my way.", AppProfile::Document), "On my way.");
+    }
+
+    #[test]
+    fn parses_delayed_voice_commands() {
+        assert_eq!(
+            parse_command("Hi bro send after 30 seconds."),
+            ParsedCommand {
+                text: "Hi bro".into(),
+                action: CommandAction::SendAfter(Duration::from_secs(30)),
+            }
+        );
+        assert_eq!(
+            parse_command("See you soon, send in two minutes"),
+            ParsedCommand {
+                text: "See you soon".into(),
+                action: CommandAction::SendAfter(Duration::from_secs(120)),
+            }
+        );
+        assert_eq!(
+            parse_command("Check in, send after twenty five seconds"),
+            ParsedCommand {
+                text: "Check in".into(),
+                action: CommandAction::SendAfter(Duration::from_secs(25)),
+            }
+        );
+        assert_eq!(
+            parse_command("Ping them enter after half a minute."),
+            ParsedCommand {
+                text: "Ping them".into(),
+                action: CommandAction::SendAfter(Duration::from_secs(30)),
+            }
+        );
+        assert_eq!(
+            parse_command("Scheduled test. Send one minute."),
+            ParsedCommand {
+                text: "Scheduled test.".into(),
+                action: CommandAction::SendAfter(Duration::from_secs(60)),
+            }
+        );
+        let looped = clean(
+            "Hello there. Send in one minute. Send in one minute. Send in one minute. Send in one minute.",
+            &cfg(&[]),
+        );
+        assert_eq!(
+            parse_command(&looped),
+            ParsedCommand {
+                text: "Hello there.".into(),
+                action: CommandAction::SendAfter(Duration::from_secs(60)),
+            }
+        );
+    }
+
+    #[test]
+    fn leaves_non_command_sentences_alone() {
+        assert_eq!(
+            parse_command("Please enter your password"),
+            ParsedCommand {
+                text: "Please enter your password".into(),
+                action: CommandAction::None,
+            }
+        );
+        assert_eq!(
+            parse_command("Send it to Graham"),
+            ParsedCommand {
+                text: "Send it to Graham".into(),
+                action: CommandAction::None,
+            }
+        );
     }
 }

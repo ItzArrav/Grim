@@ -8,6 +8,37 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppProfile {
+    Chat,
+    Terminal,
+    Code,
+    Browser,
+    Document,
+}
+
+/// Maps a friendly app name to a formatting profile for cross-app context awareness.
+pub fn app_profile(app: &str) -> AppProfile {
+    match app {
+        "AyuGram" | "Telegram" | "WhatsApp" | "Discord" | "Slack" => AppProfile::Chat,
+        "Terminal" | "PowerShell" | "Command Prompt" => AppProfile::Terminal,
+        "VS Code" | "Editor" | "Antigravity" => AppProfile::Code,
+        "Brave" | "Chrome" | "Edge" | "Firefox" => AppProfile::Browser,
+        _ => AppProfile::Document,
+    }
+}
+
+/// Opaque handle of the current foreground window (0 when none).
+pub fn foreground_hwnd() -> isize {
+    // SAFETY: plain Win32 query.
+    unsafe { GetForegroundWindow() as isize }
+}
+
+/// True when `hwnd` is non-zero and currently in the foreground.
+pub fn is_foreground_hwnd(hwnd: isize) -> bool {
+    hwnd != 0 && foreground_hwnd() == hwnd
+}
+
 /// True when Grim's own window has focus (dictating into the dashboard should not paste
 /// into its search box; the result still lands in history).
 pub fn foreground_is_self() -> bool {
@@ -71,6 +102,8 @@ fn friendly(stem: &str) -> String {
         "windowsterminal" | "wt" => "Terminal".into(),
         "cmd" => "Command Prompt".into(),
         "powershell" | "pwsh" => "PowerShell".into(),
+        "wezterm-gui" | "alacritty" | "kitty" => "Terminal".into(),
+        "cursor" | "windsurf" => "Editor".into(),
         "explorer" => "File Explorer".into(),
         "winword" => "Word".into(),
         "excel" => "Excel".into(),
@@ -79,6 +112,7 @@ fn friendly(stem: &str) -> String {
         "slack" => "Slack".into(),
         "discord" => "Discord".into(),
         "telegram" => "Telegram".into(),
+        "ayugram" => "AyuGram".into(),
         "whatsapp" => "WhatsApp".into(),
         "notion" => "Notion".into(),
         "obsidian" => "Obsidian".into(),

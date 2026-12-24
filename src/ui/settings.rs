@@ -15,6 +15,7 @@ use super::{DashboardApp, HEAD_H, HEAD_MB, PAD_TOP};
 
 const UNLOAD_SUB: &str =
     "Free the model after 10 minutes without dictation. First press is then ~0.2 s slower.";
+const AUTOSTART_SUB: &str = "Start Grim silently in the tray when you sign in to Windows.";
 const WAV_SUB: &str = "Save every recording to clips/ for regression tests.";
 const RESTORE_SUB: &str = "Puts your previous clipboard text back ~200 ms after pasting.";
 
@@ -60,6 +61,7 @@ struct Metrics {
     card1_h: f32,
     card2_h: f32,
     card3_h: f32,
+    card4_h: f32,
     left_total: f32,
     model_rows: Vec<f32>,
     unload_row_h: f32,
@@ -100,10 +102,26 @@ impl DashboardApp {
 
         let note1_h = 20.0 + para_height(p, il - 45.0, &trigger_note_parts(), 17.6, -0.02);
         let note2_h = 20.0 + para_height(p, il - 45.0, &hindi_note_parts(), 17.6, -0.02);
-        let card1_h = 18.0 + 36.0 + 14.0 + (24.0 + 28.0 + 10.0 + 40.0 + 12.0 + note1_h) + 14.0 + 58.0 + 16.0;
+        let card1_h = 18.0
+            + 36.0
+            + 14.0
+            + (24.0 + 28.0 + 10.0 + 40.0 + 12.0 + note1_h)
+            + 14.0
+            + 58.0
+            + 21.0
+            + 53.0
+            + 16.0;
         let card2_h = 18.0 + 36.0 + 14.0 + 24.0 + 34.0 + 21.0 + 53.0 + 16.0;
         let card3_h = 18.0 + 36.0 + 14.0 + 34.0 + 12.0 + note2_h + 16.0;
-        let left_total = card1_h + 14.0 + card2_h + 14.0 + card3_h;
+        let card4_h = 18.0
+            + 36.0
+            + 14.0
+            + (24.0 + 40.0 + 14.0)
+            + 24.0
+            + (self.draft.text.snippets.len() as f32 * 36.0)
+            + 38.0
+            + 16.0;
+        let left_total = card1_h + 14.0 + card2_h + 14.0 + card3_h + 14.0 + card4_h;
 
         let models = lock(&self.shared.models).clone();
         let mut model_rows = Vec::with_capacity(models.len());
@@ -142,6 +160,7 @@ impl DashboardApp {
             card1_h,
             card2_h,
             card3_h,
+            card4_h,
             left_total,
             model_rows,
             unload_row_h,
@@ -247,6 +266,7 @@ impl DashboardApp {
         let reset_rect = Rect::from_min_size(Pos2::new(save_rect.left() - 8.0 - reset_w, top + 2.0), Vec2::new(reset_w, 38.0));
         if button(ui, reset_rect, "Reset", None, BtnKind::Secondary, true, "reset_settings").clicked() {
             self.draft = Config::default();
+            self.dict_input.clear();
             self.draft_dirty = true;
             self.capturing = false;
             self.capture_error = None;
@@ -422,6 +442,42 @@ impl DashboardApp {
                 self.draft_dirty = true;
             }
         }
+        y += 34.0 + 14.0;
+        p.line_segment(
+            [Pos2::new(x, y + 0.5), Pos2::new(x + il, y + 0.5)],
+            Stroke::new(1.0, LINE_SOFT),
+        );
+        y += 21.0;
+        let row = Rect::from_min_size(Pos2::new(x, y), Vec2::new(il, 53.0));
+        let rid = Id::unique("opt_autostart");
+        let resp = ui.interact(row, rid, Sense::click());
+        if resp.hovered() {
+            p.rect_filled(row, 10, ROW_HOVER);
+        }
+        tracked(
+            &p,
+            Pos2::new(row.left() + 2.0, row.top() + 9.0),
+            Align2::LEFT_TOP,
+            "Start Grim at Windows sign-in",
+            f_med(13.0),
+            INK,
+            -0.08,
+        );
+        tracked(
+            &p,
+            Pos2::new(row.left() + 2.0, row.top() + 28.0),
+            Align2::LEFT_TOP,
+            AUTOSTART_SUB,
+            f_reg(11.5),
+            INK_3,
+            -0.02,
+        );
+        let trect = Rect::from_center_size(Pos2::new(row.right() - 2.0 - 17.0, row.center().y), Vec2::new(34.0, 20.0));
+        paint_toggle(&ctx, &p, trect, self.draft.autostart, rid.with("tog"));
+        if clickable(resp, true).clicked() {
+            self.draft.autostart = !self.draft.autostart;
+            self.draft_dirty = true;
+        }
 
         // -- Output card --
         let c2 = Rect::from_min_size(Pos2::new(lx, c1.bottom() + 14.0), Vec2::new(m.left_w, m.card2_h));
@@ -524,6 +580,97 @@ impl DashboardApp {
             ROSE_NOTE_LINE,
             &hindi_note_parts(),
         );
+
+        // -- Dictionary & Snippets card --
+        let c4 = Rect::from_min_size(Pos2::new(lx, c3.bottom() + 14.0), Vec2::new(m.left_w, m.card4_h));
+        card(&p, c4, R_CARD);
+        Self::draw_set_head(
+            &p,
+            c4,
+            Icon::Type,
+            "Dictionary & Snippets",
+            "Custom words Whisper should recognize, plus spoken text shortcuts.",
+        );
+        let mut y = c4.top() + 18.0 + 36.0 + 14.0;
+        Self::field_label(&p, x, y, "Personal dictionary (comma-separated)");
+        y += 24.0;
+        let dict_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(il, 40.0));
+        if text_field(
+            ui,
+            dict_rect,
+            &mut self.dict_input,
+            Id::unique("dict_field"),
+            false,
+            "Wispr Flow, AyuGram, Vulkan, ...",
+        ) {
+            self.draft.text.dictionary = self
+                .dict_input
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            self.draft_dirty = true;
+        }
+        y += 40.0 + 14.0;
+
+        Self::field_label(&p, x, y, "Snippets (spoken trigger -> expanded text)");
+        y += 24.0;
+        let mut remove_idx: Option<usize> = None;
+        for (i, (trig, exp)) in self.draft.text.snippets.iter().enumerate() {
+            let row = Rect::from_min_size(Pos2::new(x, y), Vec2::new(il, 32.0));
+            p.rect_filled(row, 8, ROW_HOVER);
+            let del_r = Rect::from_min_size(Pos2::new(row.right() - 28.0, row.top() + 2.0), Vec2::splat(28.0));
+            let del_resp = ui.interact(del_r, Id::unique(("snip_del", i)), Sense::click());
+            icons::draw(&p, Icon::X, del_r.center(), 13.0, if del_resp.hovered() { ROSE } else { INK_3 }, 1.7);
+            if clickable(del_resp, true).clicked() {
+                remove_idx = Some(i);
+            }
+            let summary = format!("{trig}  \u{2192}  {exp}");
+            truncated(
+                &p,
+                Pos2::new(row.left() + 10.0, row.center().y - 8.0),
+                (il - 42.0).max(40.0),
+                &summary,
+                f_reg(12.5),
+                INK_2,
+                -0.02,
+            );
+            y += 36.0;
+        }
+        if let Some(idx) = remove_idx {
+            self.draft.text.snippets.remove(idx);
+            self.draft_dirty = true;
+        }
+        let add_w = button_width(&p, "Add", None);
+        let trig_w = ((il - add_w - 16.0) * 0.38).max(80.0);
+        let exp_w = (il - add_w - 16.0 - trig_w).max(100.0);
+        text_field(
+            ui,
+            Rect::from_min_size(Pos2::new(x, y), Vec2::new(trig_w, 38.0)),
+            &mut self.snip_trigger,
+            Id::unique("snip_trig"),
+            false,
+            "my email",
+        );
+        text_field(
+            ui,
+            Rect::from_min_size(Pos2::new(x + trig_w + 8.0, y), Vec2::new(exp_w, 38.0)),
+            &mut self.snip_expansion,
+            Id::unique("snip_exp"),
+            false,
+            "you@example.com",
+        );
+        let add_rect = Rect::from_min_size(Pos2::new(x + trig_w + 8.0 + exp_w + 8.0, y), Vec2::new(add_w, 38.0));
+        let can_add = !self.snip_trigger.trim().is_empty() && !self.snip_expansion.trim().is_empty();
+        if button(ui, add_rect, "Add", None, BtnKind::Secondary, can_add, "snip_add").clicked() {
+            self.draft.text.snippets.push((
+                self.snip_trigger.trim().to_string(),
+                self.snip_expansion.trim().to_string(),
+            ));
+            self.snip_trigger.clear();
+            self.snip_expansion.clear();
+            self.draft_dirty = true;
+        }
 
         // ============== RIGHT COLUMN ==============
 

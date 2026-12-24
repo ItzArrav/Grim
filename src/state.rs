@@ -24,12 +24,17 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub enum Phase {
     Idle,
     Recording { started: Instant },
+    Meeting { started: Instant, words: usize },
     Transcribing { queued: usize },
 }
 
 impl Phase {
     pub fn is_recording(&self) -> bool {
-        matches!(self, Phase::Recording { .. })
+        matches!(self, Phase::Recording { .. } | Phase::Meeting { .. })
+    }
+
+    pub fn is_meeting(&self) -> bool {
+        matches!(self, Phase::Meeting { .. })
     }
 }
 
@@ -246,6 +251,10 @@ pub enum AppCommand {
     OpenUi,
     /// Start recording when idle, stop + transcribe when recording.
     Toggle,
+    /// Start or stop continuous local meeting notes (streams to notes/*.md).
+    ToggleMeeting,
+    /// Fallback hotkey event from the dashboard window when it is focused.
+    Hotkey(crate::hotkey::HotkeyEvent),
     /// Drop the current recording without transcribing.
     Cancel,
     /// Persist a new config, apply it live, and rebuild the model list.

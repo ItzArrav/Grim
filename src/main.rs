@@ -17,6 +17,7 @@
 
 mod asr;
 mod audio;
+mod autostart;
 mod cloud;
 mod config;
 mod foreground;
@@ -24,6 +25,7 @@ mod history;
 mod hotkey;
 mod icon;
 mod inject;
+mod notes;
 mod postprocess;
 mod state;
 mod tray;
@@ -31,11 +33,11 @@ mod ui;
 
 use anyhow::{Context, Result};
 use crossbeam_channel as channel;
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use config::{ActivationMode, Config};
 use history::HistoryEntry;
@@ -97,6 +99,11 @@ fn run() -> Result<()> {
     // regardless of the working directory the app was started from.
     let config_path = std::path::absolute(&cli.config).unwrap_or_else(|_| cli.config.clone());
     let cfg = Config::load(&config_path)?;
+    if cfg.autostart {
+        if let Err(e) = autostart::sync(true, &config_path) {
+            eprintln!("[grim] autostart sync failed: {e:#}");
+        }
+    }
     let model_path = cfg.model_path(&config_path);
 
     if cli.list_devices {
@@ -221,9 +228,9 @@ fn run() -> Result<()> {
 
     // 2) ASR worker thread (owns the model). Jobs are bounded so rapid clips can't grow memory;
     //    config updates go through a separate unbounded channel and apply between clips.
-    let (job_tx, job_rx) = channel::bounded::<Vec<f32>>(4);
+    let (job_tx, job_rx) = channel::bounded::<asr::AsrJob>(16);
     let (worker_cfg_tx, worker_cfg_rx) = channel::unbounded::<asr::WorkerConfig>();
-    let (res_tx, res_rx) = channel::unbounded::<std::result::Result<asr::Transcript, String>>();
+    let (res_tx, res_rx) = channel::unbounded::<asr::WorkerResult>();
     let initial_worker_cfg = worker_config(&cfg, &model_path);
     asr::spawn_worker(initial_worker_cfg, job_rx, worker_cfg_rx, res_tx);
 
@@ -233,9 +240,11 @@ fn run() -> Result<()> {
         config_path: config_path.clone(),
         job_tx,
         worker_cfg_tx,
-        recorder: None,
-        started_at: None,
-        pending: VecDeque::new(),
+        next_session_id: 1,
+        active: None,
+        sessions: HashMap::new(),
+        meeting: None,
+        scheduled_sends: Vec::new(),
     };
     core.refresh_phase();
 
@@ -244,27 +253,30 @@ fn run() -> Result<()> {
     }
 
     loop {
+        let mut tick = if core.should_poll_chunks() {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_secs(86_400)
+        };
+        if let Some(d) = core.next_send_delay() {
+            tick = tick.min(d);
+        }
         channel::select! {
             recv(hk_rx) -> msg => {
                 let Ok(ev) = msg else { break };
-                match (core.cfg.hotkey.mode, ev) {
-                    // Push-to-talk: hold to record, release to transcribe.
-                    (ActivationMode::PushToTalk, HotkeyEvent::Pressed) => core.start_recording(),
-                    (ActivationMode::PushToTalk, HotkeyEvent::Released) => core.stop_recording(),
-                    // Toggle: first press starts, second press stops.
-                    (ActivationMode::Toggle, HotkeyEvent::Pressed) => core.toggle(),
-                    (ActivationMode::Toggle, HotkeyEvent::Released) => {}
-                }
+                core.on_hotkey(ev);
             }
             recv(res_rx) -> msg => {
-                let Ok(result) = msg else { break };
-                core.on_result(result);
+                let Ok(res) = msg else { break };
+                core.on_result(res);
             }
             recv(app_rx) -> msg => {
                 let Ok(cmd) = msg else { break };
                 match cmd {
                     AppCommand::OpenUi => shared.show_ui(),
                     AppCommand::Toggle => core.toggle(),
+                    AppCommand::ToggleMeeting => core.toggle_meeting(),
+                    AppCommand::Hotkey(ev) => core.on_hotkey(ev),
                     AppCommand::Cancel => core.cancel(),
                     AppCommand::SaveConfig(new_cfg) => core.apply_config(*new_cfg),
                     AppCommand::Quit => {
@@ -272,6 +284,10 @@ fn run() -> Result<()> {
                         break;
                     }
                 }
+            }
+            recv(channel::after(tick)) -> _ => {
+                core.poll_chunk();
+                core.flush_due_sends();
             }
         }
     }
@@ -283,22 +299,87 @@ fn run() -> Result<()> {
 
 // --------------------------- orchestrator state ---------------------------
 
-struct JobMeta {
-    audio_ms: u64,
+const CHUNK_MIN_SECS: f32 = 8.0;
+const CHUNK_MAX_SECS: f32 = 14.0;
+const CHUNK_PAUSE_MS: u32 = 320;
+
+struct ActiveSession {
+    id: u64,
+    recorder: audio::Recording,
+    started_at: Instant,
+    next_seq: usize,
     app: String,
+    hwnd: isize,
     model: String,
+    total_audio_ms: u64,
+    wav_chunks: Vec<Vec<f32>>,
+    is_meeting: bool,
+}
+
+struct ActiveMeeting {
+    id: u64,
+    note: notes::MeetingNote,
+    model: String,
+    total_audio_ms: u64,
+    total_asr_ms: u64,
+    final_seq: Option<usize>,
+    received: usize,
+}
+
+struct PendingSession {
+    app: String,
+    hwnd: isize,
+    model: String,
+    total_audio_ms: u64,
+    stop_at: Option<Instant>,
+    final_seq: Option<usize>,
+    chunks: Vec<Option<asr::Transcript>>,
+    cancelled: bool,
+}
+
+impl PendingSession {
+    fn is_ready(&self) -> bool {
+        let Some(n) = self.final_seq else {
+            return false;
+        };
+        self.chunks.len() > n && self.chunks[..=n].iter().all(|c| c.is_some())
+    }
+}
+
+struct ScheduledSend {
+    due: Instant,
+    hwnd: isize,
+    app: String,
 }
 
 struct Core {
     shared: Arc<Shared>,
     cfg: Config,
     config_path: PathBuf,
-    job_tx: channel::Sender<Vec<f32>>,
+    job_tx: channel::Sender<asr::AsrJob>,
     worker_cfg_tx: channel::Sender<asr::WorkerConfig>,
-    recorder: Option<audio::Recording>,
-    started_at: Option<Instant>,
-    /// One meta per queued/in-flight clip, in FIFO order (the worker answers in order).
-    pending: VecDeque<JobMeta>,
+    next_session_id: u64,
+    active: Option<ActiveSession>,
+    sessions: HashMap<u64, PendingSession>,
+    meeting: Option<ActiveMeeting>,
+    scheduled_sends: Vec<ScheduledSend>,
+}
+
+fn combined_initial_prompt(text: &config::TextConfig) -> String {
+    let base = text.initial_prompt.trim();
+    let dict: Vec<&str> = text
+        .dictionary
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if dict.is_empty() {
+        base.to_string()
+    } else if base.is_empty() {
+        format!("Terms: {}.", dict.join(", "))
+    } else {
+        format!("{base} Terms: {}.", dict.join(", "))
+    }
 }
 
 fn worker_config(cfg: &Config, model_path: &Path) -> asr::WorkerConfig {
@@ -308,7 +389,7 @@ fn worker_config(cfg: &Config, model_path: &Path) -> asr::WorkerConfig {
         model_path: model_path.to_path_buf(),
         threads: cfg.model.threads,
         language: cfg.model.language.clone(),
-        initial_prompt: cfg.text.initial_prompt.clone(),
+        initial_prompt: combined_initial_prompt(&cfg.text),
         flash_attn: cfg.model.flash_attn,
         use_gpu: cfg.model.use_gpu,
         beam_size: cfg.model.beam_size,
@@ -317,33 +398,128 @@ fn worker_config(cfg: &Config, model_path: &Path) -> asr::WorkerConfig {
 }
 
 impl Core {
+    fn should_poll_chunks(&self) -> bool {
+        self.active
+            .as_ref()
+            .map(|a| a.is_meeting || self.cfg.model.engine == config::Engine::Local)
+            .unwrap_or(false)
+    }
+
     fn refresh_phase(&self) {
-        let phase = if let Some(t) = self.started_at {
-            Phase::Recording { started: t }
-        } else if !self.pending.is_empty() {
-            Phase::Transcribing {
-                queued: self.pending.len(),
+        let queued = self
+            .sessions
+            .values()
+            .filter(|s| !s.cancelled && s.stop_at.is_some())
+            .count()
+            + usize::from(self.meeting.as_ref().map(|m| m.final_seq.is_some()).unwrap_or(false));
+        let phase = if let Some(act) = &self.active {
+            if act.is_meeting {
+                let words = self.meeting.as_ref().map(|m| m.note.words).unwrap_or(0);
+                Phase::Meeting {
+                    started: act.started_at,
+                    words,
+                }
+            } else {
+                Phase::Recording {
+                    started: act.started_at,
+                }
             }
+        } else if queued > 0 {
+            Phase::Transcribing { queued }
         } else {
             Phase::Idle
         };
         let (tip, status) = match &phase {
             Phase::Idle => ("Grim - ready", 0),
             Phase::Recording { .. } => ("Grim - listening (mic on)...", 1),
+            Phase::Meeting { .. } => ("Grim - recording meeting notes...", 1),
             Phase::Transcribing { .. } => ("Grim - transcribing...", 2),
         };
         self.shared.set_phase(phase);
         self.shared.set_tray_status(tip, status);
     }
 
+    fn on_hotkey(&mut self, ev: HotkeyEvent) {
+        match (self.cfg.hotkey.mode, ev) {
+            // Push-to-talk: hold to record, release to transcribe.
+            (ActivationMode::PushToTalk, HotkeyEvent::Pressed) => self.start_recording(),
+            (ActivationMode::PushToTalk, HotkeyEvent::Released) => self.stop_recording(),
+            // Toggle: first press starts, second press stops.
+            (ActivationMode::Toggle, HotkeyEvent::Pressed) => self.toggle(),
+            (ActivationMode::Toggle, HotkeyEvent::Released) => {}
+        }
+    }
+
+    fn next_send_delay(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.scheduled_sends
+            .iter()
+            .map(|s| s.due.saturating_duration_since(now))
+            .min()
+    }
+
+    fn flush_due_sends(&mut self) {
+        if self.scheduled_sends.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut ready = Vec::new();
+        let mut rest = Vec::new();
+        for s in self.scheduled_sends.drain(..) {
+            if s.due <= now {
+                ready.push(s);
+            } else {
+                rest.push(s);
+            }
+        }
+        self.scheduled_sends = rest;
+        for s in ready {
+            if foreground::is_foreground_hwnd(s.hwnd) {
+                match inject::press_enter() {
+                    Ok(()) => {
+                        println!("\u{bb} [enter in {}]", s.app);
+                        self.shared
+                            .notice(NoticeKind::Success, format!("Sent (Enter) in {}", s.app));
+                    }
+                    Err(e) => {
+                        eprintln!("  ! delayed send failed: {e:#}");
+                        self.shared
+                            .notice(NoticeKind::Error, format!("Couldn't press Enter: {e:#}"));
+                    }
+                }
+            } else {
+                eprintln!("[grim] delayed send skipped (switched away from {})", s.app);
+                self.shared.notice(
+                    NoticeKind::Info,
+                    format!("Delayed send skipped (switched away from {})", s.app),
+                );
+            }
+        }
+    }
+
     fn start_recording(&mut self) {
-        if self.recorder.is_some() {
+        if self.active.is_some() {
             return;
         }
         match audio::start(&self.cfg.audio, self.shared.level.clone()) {
-            Ok(rec) => {
-                self.recorder = Some(rec);
-                self.started_at = Some(Instant::now());
+            Ok(recorder) => {
+                let id = self.next_session_id;
+                self.next_session_id += 1;
+                let app = foreground::foreground_app();
+                let hwnd = foreground::foreground_hwnd();
+                let model = asr::model_display_name(&self.cfg.model_path(&self.config_path));
+                self.active = Some(ActiveSession {
+                    id,
+                    recorder,
+                    started_at: Instant::now(),
+                    next_seq: 0,
+                    app,
+                    hwnd,
+                    model,
+                    total_audio_ms: 0,
+                    wav_chunks: Vec::new(),
+                    is_meeting: false,
+                });
                 self.refresh_phase();
             }
             Err(e) => {
@@ -354,15 +530,192 @@ impl Core {
         }
     }
 
-    fn stop_recording(&mut self) {
-        let Some(rec) = self.recorder.take() else {
+    fn toggle_meeting(&mut self) {
+        if let Some(act) = &self.active {
+            if act.is_meeting {
+                self.stop_meeting();
+            } else {
+                self.shared
+                    .notice(NoticeKind::Info, "Stop current dictation before starting meeting notes");
+            }
+            return;
+        }
+        if self.meeting.is_some() {
+            self.shared
+                .notice(NoticeKind::Info, "Still saving previous meeting note");
+            return;
+        }
+        let note = match notes::MeetingNote::create(&self.config_path) {
+            Ok(n) => n,
+            Err(e) => {
+                self.shared
+                    .notice(NoticeKind::Error, format!("Couldn't create meeting note: {e:#}"));
+                return;
+            }
+        };
+        let mut audio_cfg = self.cfg.audio.clone();
+        audio_cfg.max_seconds = audio_cfg.max_seconds.max(7200);
+        match audio::start(&audio_cfg, self.shared.level.clone()) {
+            Ok(recorder) => {
+                let id = self.next_session_id;
+                self.next_session_id += 1;
+                let model = asr::model_display_name(&self.cfg.model_path(&self.config_path));
+                let rel = note.rel_display.clone();
+                self.meeting = Some(ActiveMeeting {
+                    id,
+                    note,
+                    model: model.clone(),
+                    total_audio_ms: 0,
+                    total_asr_ms: 0,
+                    final_seq: None,
+                    received: 0,
+                });
+                self.active = Some(ActiveSession {
+                    id,
+                    recorder,
+                    started_at: Instant::now(),
+                    next_seq: 0,
+                    app: "Meeting Notes".into(),
+                    hwnd: 0,
+                    model,
+                    total_audio_ms: 0,
+                    wav_chunks: Vec::new(),
+                    is_meeting: true,
+                });
+                println!("\u{2026} meeting notes started -> {rel}");
+                self.shared
+                    .notice(NoticeKind::Info, format!("Meeting notes started ({rel})"));
+                self.refresh_phase();
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&note.path);
+                self.shared
+                    .notice(NoticeKind::Error, format!("Microphone error: {e:#}"));
+            }
+        }
+    }
+
+    fn stop_meeting(&mut self) {
+        let Some(act) = self.active.take() else {
             return;
         };
-        let started = self.started_at.take();
-        let (mono, rate) = rec.stop();
-        let recorded_for = started.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+        let (_mono, rate) = act.recorder.stop();
+        let audio16k = audio::resample_to_16k(&_mono, rate);
+        let tail_silent =
+            audio16k.len() < (audio::TARGET_RATE as usize / 3) || audio::rms(&audio16k) < 0.0008;
+        let job_audio = if tail_silent { Vec::new() } else { audio16k };
+        let tail_ms = (job_audio.len() as u64 * 1000) / audio::TARGET_RATE as u64;
+        let seq = act.next_seq;
+        if let Some(m) = self.meeting.as_mut() {
+            m.total_audio_ms += tail_ms;
+            m.final_seq = Some(seq);
+        }
+        if self
+            .job_tx
+            .try_send(asr::AsrJob {
+                session_id: act.id,
+                seq,
+                audio_16k: job_audio,
+            })
+            .is_err()
+        {
+            if let Some(m) = self.meeting.take() {
+                let _ = m.note.finish();
+            }
+        }
+        self.refresh_phase();
+    }
 
-        if recorded_for < 0.35 || mono.len() < (rate as usize / 3) {
+    fn ensure_pending_session(
+        &mut self,
+        id: u64,
+        app: &str,
+        hwnd: isize,
+        model: &str,
+    ) -> &mut PendingSession {
+        self.sessions.entry(id).or_insert_with(|| PendingSession {
+            app: app.to_string(),
+            hwnd,
+            model: model.to_string(),
+            total_audio_ms: 0,
+            stop_at: None,
+            final_seq: None,
+            chunks: Vec::new(),
+            cancelled: false,
+        })
+    }
+
+    fn poll_chunk(&mut self) {
+        if !self.should_poll_chunks() {
+            return;
+        }
+        let Some(act) = self.active.as_mut() else {
+            return;
+        };
+        let Some((mono, rate)) = act
+            .recorder
+            .drain_chunk_if_ready(CHUNK_MIN_SECS, CHUNK_MAX_SECS, CHUNK_PAUSE_MS)
+        else {
+            return;
+        };
+        let audio16k = audio::resample_to_16k(&mono, rate);
+        let save_wav = !self.cfg.audio.wav_dir.trim().is_empty();
+        if save_wav {
+            act.wav_chunks.push(audio16k.clone());
+        }
+        if audio::rms(&audio16k) < 0.0008 {
+            return;
+        }
+        let audio_ms = (audio16k.len() as u64 * 1000) / audio::TARGET_RATE as u64;
+        let id = act.id;
+        let seq = act.next_seq;
+        let app = act.app.clone();
+        let hwnd = act.hwnd;
+        let model = act.model.clone();
+        let is_meeting = act.is_meeting;
+        let secs = audio16k.len() as f32 / audio::TARGET_RATE as f32;
+        println!("\u{2026} streaming chunk #{} ({secs:.1}s)", seq + 1);
+        match self.job_tx.try_send(asr::AsrJob {
+            session_id: id,
+            seq,
+            audio_16k: audio16k,
+        }) {
+            Ok(()) => {
+                act.next_seq += 1;
+                act.total_audio_ms += audio_ms;
+                let total_audio_ms = act.total_audio_ms;
+                if is_meeting {
+                    if let Some(m) = self.meeting.as_mut() {
+                        m.total_audio_ms = total_audio_ms;
+                    }
+                } else {
+                    let pend = self.ensure_pending_session(id, &app, hwnd, &model);
+                    pend.total_audio_ms = total_audio_ms;
+                }
+            }
+            Err(channel::TrySendError::Full(_)) => {
+                eprintln!("[grim] transcription backlog full - chunk dropped");
+            }
+            Err(channel::TrySendError::Disconnected(_)) => {
+                eprintln!("[grim] asr worker is gone");
+            }
+        }
+    }
+
+    fn stop_recording(&mut self) {
+        if self.active.as_ref().map(|a| a.is_meeting).unwrap_or(false) {
+            self.stop_meeting();
+            return;
+        }
+        let Some(act) = self.active.take() else {
+            return;
+        };
+        let captured_secs = act.recorder.total_secs();
+        let (mono, rate) = act.recorder.stop();
+        let elapsed_secs = act.started_at.elapsed().as_secs_f32();
+        let recorded_for = elapsed_secs.max(captured_secs);
+
+        if act.next_seq == 0 && (recorded_for < 0.35 || mono.len() < (rate as usize / 3)) {
             eprintln!("[grim] clip too short ({recorded_for:.2}s) \u{2014} ignored");
             self.shared
                 .notice(NoticeKind::Info, "Too short \u{2014} hold the key while you speak");
@@ -371,8 +724,11 @@ impl Core {
         }
 
         let audio16k = audio::resample_to_16k(&mono, rate);
-        let level = audio::rms(&audio16k);
-        if level < 0.0008 {
+        let tail_silent = audio16k.len() < (audio::TARGET_RATE as usize / 3)
+            || audio::rms(&audio16k) < 0.0008;
+
+        if act.next_seq == 0 && tail_silent {
+            let level = audio::rms(&audio16k);
             eprintln!("[grim] clip is silent (rms {level:.5}) - ignored");
             let dev = if self.cfg.audio.device.trim().is_empty() {
                 audio::default_input_device_name().unwrap_or_else(|| "default microphone".into())
@@ -401,29 +757,74 @@ impl Core {
                     dir = parent.join(dir);
                 }
             }
-            if let Err(e) = dump_wav(&audio16k, &dir) {
+            let full_wav = if act.wav_chunks.is_empty() {
+                audio16k.clone()
+            } else {
+                let total_len: usize =
+                    act.wav_chunks.iter().map(|c| c.len()).sum::<usize>() + audio16k.len();
+                let mut combined = Vec::with_capacity(total_len);
+                for c in &act.wav_chunks {
+                    combined.extend_from_slice(c);
+                }
+                combined.extend_from_slice(&audio16k);
+                combined
+            };
+            if let Err(e) = dump_wav(&full_wav, &dir) {
                 eprintln!("[grim] wav dump failed: {e:#}");
             }
         }
 
-        let audio_ms = (audio16k.len() as u64 * 1000) / audio::TARGET_RATE as u64;
-        let app = foreground::foreground_app();
-        let model = asr::model_display_name(&self.cfg.model_path(&self.config_path));
-        let secs = audio16k.len() as f32 / audio::TARGET_RATE as f32;
-        println!("\u{2026} transcribing {secs:.1}s of audio");
+        let job_audio = if act.next_seq > 0 && tail_silent {
+            Vec::new()
+        } else {
+            audio16k
+        };
+        let tail_ms = (job_audio.len() as u64 * 1000) / audio::TARGET_RATE as u64;
+        let seq = act.next_seq;
+        let secs = job_audio.len() as f32 / audio::TARGET_RATE as f32;
+        if act.next_seq == 0 {
+            println!("\u{2026} transcribing {secs:.1}s of audio");
+        } else if !job_audio.is_empty() {
+            println!("\u{2026} transcribing final chunk #{} ({secs:.1}s)", seq + 1);
+        }
 
-        match self.job_tx.try_send(audio16k) {
-            Ok(()) => self.pending.push_back(JobMeta {
-                audio_ms,
-                app,
-                model,
-            }),
+        let id = act.id;
+        let hwnd_now = foreground::foreground_hwnd();
+        let (app, hwnd) = if hwnd_now != 0 {
+            (foreground::foreground_app(), hwnd_now)
+        } else {
+            (act.app, act.hwnd)
+        };
+        let model = act.model;
+        let total_audio_ms = act.total_audio_ms + tail_ms;
+        match self.job_tx.try_send(asr::AsrJob {
+            session_id: id,
+            seq,
+            audio_16k: job_audio,
+        }) {
+            Ok(()) => {
+                let pend = self.ensure_pending_session(id, &app, hwnd, &model);
+                pend.app = app;
+                pend.hwnd = hwnd;
+                pend.total_audio_ms = total_audio_ms;
+                pend.stop_at = Some(Instant::now());
+                pend.final_seq = Some(seq);
+            }
             Err(channel::TrySendError::Full(_)) => {
-                eprintln!("[grim] transcription backlog is full (4 clips) \u{2014} clip dropped");
-                self.shared
-                    .notice(NoticeKind::Info, "Still transcribing \u{2014} clip dropped");
+                if act.next_seq > 0 {
+                    let pend = self.ensure_pending_session(id, &app, hwnd, &model);
+                    pend.app = app;
+                    pend.hwnd = hwnd;
+                    pend.stop_at = Some(Instant::now());
+                    pend.final_seq = Some(act.next_seq - 1);
+                } else {
+                    eprintln!("[grim] transcription backlog is full \u{2014} clip dropped");
+                    self.shared
+                        .notice(NoticeKind::Info, "Still transcribing \u{2014} clip dropped");
+                }
             }
             Err(channel::TrySendError::Disconnected(_)) => {
+                self.sessions.remove(&id);
                 eprintln!("[grim] asr worker is gone");
             }
         }
@@ -431,7 +832,7 @@ impl Core {
     }
 
     fn toggle(&mut self) {
-        if self.recorder.is_some() {
+        if self.active.is_some() {
             self.stop_recording();
         } else {
             self.start_recording();
@@ -440,66 +841,250 @@ impl Core {
 
     /// Drops the active recording without transcribing (Esc in the UI, tray, ...).
     fn cancel(&mut self) {
-        if let Some(rec) = self.recorder.take() {
-            drop(rec);
+        if let Some(act) = self.active.take() {
+            drop(act.recorder);
             self.shared.level.store(0.0f32.to_bits(), Ordering::Relaxed);
-            self.started_at = None;
+            if act.is_meeting {
+                if let Some(m) = self.meeting.take() {
+                    let _ = m.note.finish();
+                    self.shared.notice(
+                        NoticeKind::Info,
+                        format!("Meeting note saved ({})", m.note.rel_display),
+                    );
+                }
+                self.refresh_phase();
+                return;
+            }
+            if act.next_seq > 0 {
+                let id = act.id;
+                let pend = self.ensure_pending_session(id, &act.app, act.hwnd, &act.model);
+                pend.cancelled = true;
+                pend.final_seq = Some(act.next_seq);
+                let _ = self.job_tx.try_send(asr::AsrJob {
+                    session_id: id,
+                    seq: act.next_seq,
+                    audio_16k: Vec::new(),
+                });
+            }
             eprintln!("[grim] recording cancelled");
             self.shared
                 .notice(NoticeKind::Info, "Cancelled \u{2014} nothing was pasted");
             self.refresh_phase();
+        } else if !self.scheduled_sends.is_empty() {
+            let n = self.scheduled_sends.len();
+            self.scheduled_sends.clear();
+            eprintln!("[grim] cancelled {n} pending delayed send(s)");
+            self.shared
+                .notice(NoticeKind::Info, "Cancelled pending send");
         }
     }
 
-    fn on_result(&mut self, result: std::result::Result<asr::Transcript, String>) {
-        let meta = self.pending.pop_front();
-        match result {
+    fn on_result(&mut self, res: asr::WorkerResult) {
+        if self.meeting.as_ref().map(|m| m.id == res.session_id).unwrap_or(false) {
+            self.on_meeting_result(res);
+            return;
+        }
+        match res.outcome {
             Ok(tr) => {
-                let text = postprocess::clean(&tr.text, &self.cfg.text);
-                if text.is_empty() {
+                let seq = tr.seq;
+                let ready = if let Some(pend) = self.sessions.get_mut(&res.session_id) {
+                    if pend.chunks.len() <= seq {
+                        pend.chunks.resize_with(seq + 1, || None);
+                    }
+                    pend.chunks[seq] = Some(tr);
+                    pend.is_ready()
+                } else {
+                    false
+                };
+                if !ready {
+                    return;
+                }
+                let Some(pend) = self.sessions.remove(&res.session_id) else {
+                    return;
+                };
+                if pend.cancelled {
+                    self.refresh_phase();
+                    return;
+                }
+                let mut joined = String::new();
+                let mut asr_total_ms = 0u64;
+                let mut lang = String::new();
+                let chunk_count = pend.chunks.len();
+                for chunk in pend.chunks.into_iter().flatten() {
+                    asr_total_ms += chunk.transcribe_ms;
+                    if lang.is_empty() && !chunk.language.is_empty() {
+                        lang = chunk.language;
+                    }
+                    let part = chunk.text.trim();
+                    if !part.is_empty() {
+                        if !joined.is_empty() {
+                            joined.push(' ');
+                        }
+                        joined.push_str(part);
+                    }
+                }
+                let wait_ms = pend
+                    .stop_at
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(asr_total_ms);
+                if chunk_count > 1 {
+                    eprintln!(
+                        "[grim] {:.1}s audio ({} chunks) -> ready {} ms after release (asr total {} ms)",
+                        pend.total_audio_ms as f64 / 1000.0,
+                        chunk_count,
+                        wait_ms,
+                        asr_total_ms
+                    );
+                }
+                let cleaned = postprocess::clean(&joined, &self.cfg.text);
+                let mut parsed = if self.cfg.text.voice_commands {
+                    postprocess::parse_command(&cleaned)
+                } else {
+                    postprocess::ParsedCommand {
+                        text: cleaned.clone(),
+                        action: postprocess::CommandAction::None,
+                    }
+                };
+                if self.cfg.text.context_aware && !parsed.text.is_empty() {
+                    let profile = foreground::app_profile(&pend.app);
+                    parsed.text = postprocess::apply_context(&parsed.text, profile);
+                }
+                if parsed.text.is_empty() && parsed.action == postprocess::CommandAction::None {
                     println!("\u{bb} (nothing recognized)");
                     self.shared
                         .notice(NoticeKind::Info, "Nothing recognized \u{2014} try speaking a little louder");
                 } else {
-                    let words = text.split_whitespace().count();
-                    let target = if foreground::foreground_is_self() && !self.shared.ui_text_focused() {
+                    let words = parsed.text.split_whitespace().count();
+                    let skip_self = foreground::foreground_is_self() && !self.shared.ui_text_focused();
+                    let mut record_history = true;
+                    if skip_self {
                         // Focused on Grim's own dashboard: keep the text in history only.
+                        let action = match self.cfg.output.method {
+                            config::OutputMethod::Paste => "paste",
+                            config::OutputMethod::Type => "type",
+                        };
                         self.shared.notice(
                             NoticeKind::Info,
-                            format!("Saved to history \u{2014} {words} {}", if words == 1 { "word" } else { "words" }),
+                            format!(
+                                "Saved to history \u{2014} {words} {} (focus another app to {action} there)",
+                                if words == 1 { "word" } else { "words" }
+                            ),
                         );
-                        Ok(())
                     } else {
-                        inject::deliver(&text, self.cfg.output.method, self.cfg.output.restore_clipboard)
-                    };
-                    match target {
-                        Ok(()) => {
-                            println!("\u{bb} {text}");
-                            let verb = match self.cfg.output.method {
-                                config::OutputMethod::Paste => "Pasted",
-                                config::OutputMethod::Type => "Typed",
-                            };
-                            self.shared.notice(
-                                NoticeKind::Success,
-                                format!("{verb} at cursor \u{2014} {words} {}", if words == 1 { "word" } else { "words" }),
-                            );
-                        }
-                        Err(e) => {
-                            eprintln!("\u{bb} {text}");
-                            eprintln!("  ! could not inject text: {e:#}");
-                            self.shared
-                                .notice(NoticeKind::Error, format!("Couldn't type the text: {e:#}"));
+                        let deliver_res = if parsed.text.is_empty() {
+                            Ok(())
+                        } else {
+                            inject::deliver(
+                                &parsed.text,
+                                self.cfg.output.method,
+                                self.cfg.output.restore_clipboard,
+                            )
+                        };
+                        match deliver_res {
+                            Ok(()) => {
+                                if !parsed.text.is_empty() {
+                                    println!("\u{bb} {}", parsed.text);
+                                }
+                                let verb = match self.cfg.output.method {
+                                    config::OutputMethod::Paste => "Pasted",
+                                    config::OutputMethod::Type => "Typed",
+                                };
+                                let word_label = if words == 1 { "word" } else { "words" };
+                                match parsed.action {
+                                    postprocess::CommandAction::None => {
+                                        self.shared.notice(
+                                            NoticeKind::Success,
+                                            format!("{verb} at cursor \u{2014} {words} {word_label}"),
+                                        );
+                                    }
+                                    postprocess::CommandAction::SendNow => {
+                                        if !parsed.text.is_empty() {
+                                            std::thread::sleep(Duration::from_millis(80));
+                                        }
+                                        match inject::press_enter() {
+                                            Ok(()) => {
+                                                println!("\u{bb} [enter]");
+                                                let msg = if parsed.text.is_empty() {
+                                                    "Pressed Enter".to_string()
+                                                } else {
+                                                    format!("Sent (Enter) \u{2014} {words} {word_label}")
+                                                };
+                                                self.shared.notice(NoticeKind::Success, msg);
+                                            }
+                                            Err(e) => {
+                                                eprintln!("  ! could not press Enter: {e:#}");
+                                                self.shared.notice(
+                                                    NoticeKind::Error,
+                                                    format!("Couldn't press Enter: {e:#}"),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    postprocess::CommandAction::SendAfter(delay) => {
+                                        let secs = delay.as_secs();
+                                        self.scheduled_sends.push(ScheduledSend {
+                                            due: Instant::now() + delay,
+                                            hwnd: pend.hwnd,
+                                            app: pend.app.clone(),
+                                        });
+                                        let msg = if parsed.text.is_empty() {
+                                            format!("Pressing Enter in {secs}s")
+                                        } else {
+                                            format!("{verb} {words} {word_label} \u{b7} sending in {secs}s")
+                                        };
+                                        self.shared.notice(NoticeKind::Info, msg);
+                                    }
+                                    postprocess::CommandAction::UndoLast
+                                    | postprocess::CommandAction::SelectAll
+                                    | postprocess::CommandAction::Copy
+                                    | postprocess::CommandAction::Cut
+                                    | postprocess::CommandAction::Paste => {
+                                        record_history = false;
+                                        let (res, label) = match parsed.action {
+                                            postprocess::CommandAction::UndoLast => {
+                                                (inject::send_undo(), "Undid last action")
+                                            }
+                                            postprocess::CommandAction::SelectAll => {
+                                                (inject::send_select_all(), "Selected all")
+                                            }
+                                            postprocess::CommandAction::Copy => {
+                                                (inject::send_copy(), "Copied")
+                                            }
+                                            postprocess::CommandAction::Cut => {
+                                                (inject::send_cut(), "Cut")
+                                            }
+                                            postprocess::CommandAction::Paste => {
+                                                (inject::send_paste_shortcut(), "Pasted")
+                                            }
+                                            _ => (Ok(()), ""),
+                                        };
+                                        match res {
+                                            Ok(()) => self.shared.notice(NoticeKind::Success, label),
+                                            Err(e) => self.shared.notice(
+                                                NoticeKind::Error,
+                                                format!("Shortcut failed: {e:#}"),
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("\u{bb} {}", parsed.text);
+                                eprintln!("  ! could not inject text: {e:#}");
+                                self.shared
+                                    .notice(NoticeKind::Error, format!("Couldn't type the text: {e:#}"));
+                            }
                         }
                     }
-                    if let Some(m) = meta {
+                    if record_history && !parsed.text.is_empty() {
                         let entry = HistoryEntry {
                             ts_ms: history::now_ms(),
-                            text,
-                            app: m.app,
-                            audio_ms: m.audio_ms,
-                            transcribe_ms: tr.transcribe_ms,
-                            model: m.model,
-                            language: tr.language,
+                            text: parsed.text,
+                            app: pend.app,
+                            audio_ms: pend.total_audio_ms,
+                            transcribe_ms: wait_ms,
+                            model: pend.model,
+                            language: lang,
                         };
                         lock(&self.shared.history).push(&self.shared.history_path, entry);
                         self.shared.notify();
@@ -507,9 +1092,62 @@ impl Core {
                 }
             }
             Err(e) => {
+                self.sessions.remove(&res.session_id);
                 eprintln!("! {e}");
                 self.shared
                     .notice(NoticeKind::Error, format!("Transcription failed: {e}"));
+            }
+        }
+        self.refresh_phase();
+    }
+
+    fn on_meeting_result(&mut self, res: asr::WorkerResult) {
+        let Some(mut m) = self.meeting.take() else {
+            return;
+        };
+        match res.outcome {
+            Ok(tr) => {
+                m.received += 1;
+                m.total_asr_ms += tr.transcribe_ms;
+                let cleaned = postprocess::clean(&tr.text, &self.cfg.text);
+                if !cleaned.is_empty() {
+                    let offset = m.note.started.elapsed().as_secs();
+                    if let Err(e) = m.note.append_segment(offset, &cleaned) {
+                        eprintln!("[grim] meeting append failed: {e:#}");
+                    } else {
+                        println!("\u{bb} [meeting {}] {cleaned}", notes::fmt_mmss(offset));
+                    }
+                }
+                let done = m.final_seq.map(|f| m.received > f).unwrap_or(false);
+                if done {
+                    let _ = m.note.finish();
+                    let words = m.note.words;
+                    let rel = m.note.rel_display.clone();
+                    self.shared.notice(
+                        NoticeKind::Success,
+                        format!("Saved meeting note ({words} words) \u{2014} {rel}"),
+                    );
+                    if words > 0 {
+                        let entry = HistoryEntry {
+                            ts_ms: history::now_ms(),
+                            text: format!("Meeting note ({words} words): {rel}"),
+                            app: "Meeting Notes".into(),
+                            audio_ms: m.total_audio_ms,
+                            transcribe_ms: m.total_asr_ms,
+                            model: m.model,
+                            language: tr.language,
+                        };
+                        lock(&self.shared.history).push(&self.shared.history_path, entry);
+                        self.shared.notify();
+                    }
+                } else {
+                    self.meeting = Some(m);
+                }
+            }
+            Err(e) => {
+                let _ = m.note.finish();
+                self.shared
+                    .notice(NoticeKind::Error, format!("Meeting note stopped: {e}"));
             }
         }
         self.refresh_phase();
@@ -528,6 +1166,11 @@ impl Core {
             self.shared
                 .notice(NoticeKind::Error, format!("Couldn't save grim.toml: {e:#}"));
             return;
+        }
+        if let Err(e) = autostart::sync(new_cfg.autostart, &self.config_path) {
+            eprintln!("[grim] autostart sync failed: {e:#}");
+            self.shared
+                .notice(NoticeKind::Error, format!("Couldn't update startup entry: {e:#}"));
         }
         if let Ok(t) = Trigger::parse(&new_cfg.hotkey.trigger) {
             hotkey::set_trigger(t);
@@ -751,7 +1394,7 @@ fn transcribe_file(cfg: &Config, model_path: &std::path::Path, wav: &std::path::
             model_path: model_path.to_path_buf(),
             threads: cfg.model.threads,
             language: cfg.model.language.clone(),
-            initial_prompt: cfg.text.initial_prompt.clone(),
+            initial_prompt: combined_initial_prompt(&cfg.text),
             flash_attn: cfg.model.flash_attn,
             use_gpu: cfg.model.use_gpu,
         beam_size: cfg.model.beam_size,
@@ -774,4 +1417,38 @@ fn transcribe_file(cfg: &Config, model_path: &std::path::Path, wav: &std::path::
         text.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(seq: usize, text: &str, ms: u64) -> asr::Transcript {
+        asr::Transcript {
+            seq,
+            text: text.to_string(),
+            transcribe_ms: ms,
+            language: "en".to_string(),
+        }
+    }
+
+    #[test]
+    fn pending_session_waits_for_all_chunks_and_final() {
+        let mut p = PendingSession {
+            app: "Notepad".into(),
+            hwnd: 0,
+            model: "large-v3-turbo-q5_0".into(),
+            total_audio_ms: 25_000,
+            stop_at: None,
+            final_seq: None,
+            chunks: Vec::new(),
+            cancelled: false,
+        };
+        p.chunks.push(Some(chunk(0, "Hello Grim.", 800)));
+        assert!(!p.is_ready());
+        p.final_seq = Some(1);
+        assert!(!p.is_ready());
+        p.chunks.push(Some(chunk(1, "How are you?", 400)));
+        assert!(p.is_ready());
+    }
 }

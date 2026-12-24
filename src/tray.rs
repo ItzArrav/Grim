@@ -35,15 +35,17 @@ pub fn spawn(shared: Arc<Shared>) -> Result<()> {
             let menu = Menu::new();
             let open_item = MenuItem::new("Open Grim", true, None);
             let toggle_item = MenuItem::new("Start / stop dictation", true, None);
+            let meeting_item = MenuItem::new("Start / stop meeting notes", true, None);
             let sep = PredefinedMenuItem::separator();
             let quit_item = MenuItem::new("Quit Grim", true, None);
-            if let Err(e) = menu.append_items(&[&open_item, &toggle_item, &sep, &quit_item]) {
+            if let Err(e) = menu.append_items(&[&open_item, &toggle_item, &meeting_item, &sep, &quit_item]) {
                 let _ = ready_tx.send(Err(anyhow!("building tray menu: {e}")));
                 return;
             }
 
             let open_id = open_item.id().clone();
             let toggle_id = toggle_item.id().clone();
+            let meeting_id = meeting_item.id().clone();
             let quit_id = quit_item.id().clone();
             let tx = app_tx.clone();
             MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
@@ -51,6 +53,8 @@ pub fn spawn(shared: Arc<Shared>) -> Result<()> {
                     Some(AppCommand::OpenUi)
                 } else if event.id == toggle_id {
                     Some(AppCommand::Toggle)
+                } else if event.id == meeting_id {
+                    Some(AppCommand::ToggleMeeting)
                 } else if event.id == quit_id {
                     Some(AppCommand::Quit)
                 } else {

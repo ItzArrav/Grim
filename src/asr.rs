@@ -59,7 +59,19 @@ pub fn model_display_name(path: &Path) -> String {
     stem.strip_prefix("ggml-").unwrap_or(stem).to_string()
 }
 
+pub struct AsrJob {
+    pub session_id: u64,
+    pub seq: usize,
+    pub audio_16k: Vec<f32>,
+}
+
+pub struct WorkerResult {
+    pub session_id: u64,
+    pub outcome: std::result::Result<Transcript, String>,
+}
+
 pub struct Transcript {
+    pub seq: usize,
     pub text: String,
     pub transcribe_ms: u64,
     /// Language whisper detected/used for this clip ("en", "hi", ...).
@@ -181,9 +193,9 @@ impl AsrEngine {
 /// `WorkerMsg::Configure`, and is dropped after `unload_after_minutes` of idle time when set.
 pub fn spawn_worker(
     initial: WorkerConfig,
-    jobs: Receiver<Vec<f32>>,
+    jobs: Receiver<AsrJob>,
     configs: Receiver<WorkerConfig>,
-    results: Sender<std::result::Result<Transcript, String>>,
+    results: Sender<WorkerResult>,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name("asr-worker".into())
@@ -207,18 +219,21 @@ pub fn spawn_worker(
                 } else {
                     Duration::from_secs(86_400)
                 };
-                let audio = crossbeam_channel::select! {
+                let job = crossbeam_channel::select! {
                     recv(configs) -> msg => {
                         let Ok(new_cfg) = msg else { break };
                         let model_changed = new_cfg.model_path != cfg.model_path
                             || new_cfg.flash_attn != cfg.flash_attn
+                            || new_cfg.use_gpu != cfg.use_gpu
                             || new_cfg.engine != cfg.engine;
                         eprintln!(
-                            "[asr] config: model={} lang={} threads={} flash_attn={} unload_after={}m{}",
+                            "[asr] config: model={} lang={} threads={} flash_attn={} gpu={} beam={} unload_after={}m{}",
                             model_display_name(&new_cfg.model_path),
                             new_cfg.language,
                             new_cfg.threads,
                             new_cfg.flash_attn,
+                            new_cfg.use_gpu,
+                            new_cfg.beam_size,
                             new_cfg.unload_after_minutes,
                             if model_changed { " (model reload)" } else { "" }
                         );
@@ -230,8 +245,8 @@ pub fn spawn_worker(
                         continue;
                     }
                     recv(jobs) -> msg => {
-                        let Ok(audio) = msg else { break };
-                        audio
+                        let Ok(job) = msg else { break };
+                        job
                     }
                     recv(crossbeam_channel::after(tick)) -> _ => {
                         if idle_check {
@@ -244,6 +259,19 @@ pub fn spawn_worker(
                         continue;
                     }
                 };
+
+                if job.audio_16k.is_empty() {
+                    let _ = results.send(WorkerResult {
+                        session_id: job.session_id,
+                        outcome: Ok(Transcript {
+                            seq: job.seq,
+                            text: String::new(),
+                            transcribe_ms: 0,
+                            language: String::new(),
+                        }),
+                    });
+                    continue;
+                }
 
                 last_used = Instant::now();
                 // Cloud mode never loads the local model (keeps memory at the tray baseline).
@@ -259,18 +287,21 @@ pub fn spawn_worker(
                             engine = Some(e);
                         }
                         Err(e) => {
-                            let _ = results.send(Err(format!("{e:#}")));
+                            let _ = results.send(WorkerResult {
+                                session_id: job.session_id,
+                                outcome: Err(format!("{e:#}")),
+                            });
                             continue;
                         }
                     }
                 }
                 let t0 = Instant::now();
-                let audio_secs = audio.len() as f64 / 16_000.0;
+                let audio_secs = job.audio_16k.len() as f64 / 16_000.0;
                 let outcome = if cfg.engine == crate::config::Engine::Cloud {
-                    crate::cloud::transcribe(&audio, &cfg.cloud, &cfg.language)
+                    crate::cloud::transcribe(&job.audio_16k, &cfg.cloud, &cfg.language)
                 } else {
                     match engine.as_mut() {
-                        Some(eng) => eng.transcribe(&audio),
+                        Some(eng) => eng.transcribe(&job.audio_16k),
                         None => continue,
                     }
                 };
@@ -278,20 +309,29 @@ pub fn spawn_worker(
                     Ok((text, language)) => {
                         let ms = t0.elapsed().as_millis() as u64;
                         eprintln!(
-                            "[asr] {:.1}s audio -> {} ms ({:.2}x realtime) lang={}",
+                            "[asr] s={}#{} {:.1}s audio -> {} ms ({:.2}x realtime) lang={}",
+                            job.session_id,
+                            job.seq,
                             audio_secs,
                             ms,
                             (ms as f64 / 1000.0) / audio_secs.max(0.001),
                             language
                         );
-                        let _ = results.send(Ok(Transcript {
-                            text,
-                            transcribe_ms: ms,
-                            language,
-                        }));
+                        let _ = results.send(WorkerResult {
+                            session_id: job.session_id,
+                            outcome: Ok(Transcript {
+                                seq: job.seq,
+                                text,
+                                transcribe_ms: ms,
+                                language,
+                            }),
+                        });
                     }
                     Err(e) => {
-                        let _ = results.send(Err(format!("{e:#}")));
+                        let _ = results.send(WorkerResult {
+                            session_id: job.session_id,
+                            outcome: Err(format!("{e:#}")),
+                        });
                     }
                 }
                 last_used = Instant::now();

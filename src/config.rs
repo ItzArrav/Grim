@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub autostart: bool,
     pub hotkey: HotkeyConfig,
     pub model: ModelConfig,
     pub cloud: CloudConfig,
@@ -16,6 +17,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            autostart: false,
             hotkey: HotkeyConfig::default(),
             model: ModelConfig::default(),
             cloud: CloudConfig::default(),
@@ -112,8 +114,8 @@ impl Default for ModelConfig {
             unload_after_minutes: 0,
             flash_attn: false,
             use_gpu: true,
-            // Beam search costs ~13% more time on this CPU and is noticeably more accurate on
-            // short/quiet clips; set 1 for the fastest greedy decode.
+            // Beam search (5) protects accuracy and resists repetition loops; pause-based chunking
+            // keeps post-release latency ~1-2 s even on long dictations.
             beam_size: 5,
         }
     }
@@ -173,10 +175,18 @@ pub struct TextConfig {
     pub initial_prompt: String,
     /// Literal find/replace pairs applied after transcription, in order.
     pub replacements: Vec<(String, String)>,
+    /// Custom vocabulary words/names/jargon fed into Whisper's prompt bias.
+    pub dictionary: Vec<String>,
+    /// Spoken trigger -> expansion snippets (e.g. "my email" -> "me@example.com").
+    pub snippets: Vec<(String, String)>,
     /// Drop hesitation sounds ("um", "uh", "hmm", ...) from the transcript.
     pub remove_fillers: bool,
     /// Extra whole words to treat as fillers (on top of the built-in English + Hindi list).
     pub fillers: Vec<String>,
+    /// Detect trailing voice commands ("enter", "send", "send after 30 seconds", ...).
+    pub voice_commands: bool,
+    /// Adapt trailing punctuation to the focused app (Terminal, Chat, Browser, Docs).
+    pub context_aware: bool,
 }
 
 impl Default for TextConfig {
@@ -184,8 +194,12 @@ impl Default for TextConfig {
         Self {
             initial_prompt: String::new(),
             replacements: Vec::new(),
+            dictionary: Vec::new(),
+            snippets: Vec::new(),
             remove_fillers: true,
             fillers: Vec::new(),
+            voice_commands: true,
+            context_aware: true,
         }
     }
 }
@@ -279,6 +293,11 @@ mod tests {
         assert!(matches!(back.output.method, OutputMethod::Paste));
         assert!(back.text.remove_fillers);
         assert!(back.text.fillers.is_empty());
+        assert!(back.text.voice_commands);
+        assert!(back.text.context_aware);
+        assert!(back.text.dictionary.is_empty());
+        assert!(back.text.snippets.is_empty());
+        assert!(!back.autostart);
     }
 
     #[test]

@@ -123,6 +123,10 @@ pub struct DashboardApp {
     pub(super) ctx_ready: bool,
     /// Narrow window: stacked layout.
     pub(super) compact: bool,
+    ui_hotkey_down: bool,
+    pub(super) dict_input: String,
+    pub(super) snip_trigger: String,
+    pub(super) snip_expansion: String,
 }
 
 /// Hands free pages back to the OS after the dashboard closes (the allocator keeps them otherwise).
@@ -246,6 +250,7 @@ impl DashboardApp {
             _ => View::Dictation,
         };
         let show_about = std::env::var("GRIM_UI_ABOUT").map(|v| v == "1").unwrap_or(false);
+        let dict_input = draft.text.dictionary.join(", ");
         Self {
             shared,
             ctx: cc.egui_ctx.clone(),
@@ -285,6 +290,10 @@ impl DashboardApp {
             focus_search: false,
             ctx_ready: false,
             compact: false,
+            ui_hotkey_down: false,
+            dict_input,
+            snip_trigger: String::new(),
+            snip_expansion: String::new(),
         }
     }
 
@@ -305,6 +314,7 @@ impl DashboardApp {
         if rev != self.config_rev {
             self.config_rev = rev;
             self.draft = lock(&self.shared.config).clone();
+            self.dict_input = self.draft.text.dictionary.join(", ");
             self.draft_dirty = false;
             self.model_name = self
                 .shared
@@ -354,6 +364,7 @@ impl DashboardApp {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else if self.was_recording {
             self.bars = IDLE_BARS;
+            self.ui_hotkey_down = false;
         }
         self.was_recording = recording;
 
@@ -385,6 +396,8 @@ impl DashboardApp {
 
         if self.capturing {
             self.handle_capture(ctx);
+        } else {
+            self.handle_ui_hotkey_fallback(ctx, recording);
         }
         if self.clear_armed_until > 0.0 && now > self.clear_armed_until {
             self.clear_armed_until = 0.0;
@@ -434,6 +447,51 @@ impl DashboardApp {
         self.history_items = items;
         drop(h);
         self.filter_key = key;
+    }
+
+    /// Fallback when the dashboard window is focused and Windows delivered the trigger key
+    /// directly to winit instead of firing the low-level hook.
+    fn handle_ui_hotkey_fallback(&mut self, ctx: &Context, recording: bool) {
+        let live_trigger = lock(&self.shared.config).hotkey.trigger.clone();
+        let Ok(trig) = crate::hotkey::Trigger::parse(&live_trigger) else {
+            return;
+        };
+        if trig.main_vk != 0x86 {
+            return;
+        }
+        let mut focused = true;
+        let mut key_down = false;
+        let mut actions: Vec<crate::hotkey::HotkeyEvent> = Vec::new();
+        let mut down = self.ui_hotkey_down;
+        ctx.input(|i| {
+            focused = i.focused;
+            key_down = i.key_down(Key::F23);
+            for ev in &i.events {
+                if let egui::Event::Key {
+                    key: Key::F23,
+                    pressed,
+                    repeat,
+                    ..
+                } = ev
+                {
+                    if *pressed && !*repeat && !down {
+                        down = true;
+                        actions.push(crate::hotkey::HotkeyEvent::Pressed);
+                    } else if !*pressed && down {
+                        down = false;
+                        actions.push(crate::hotkey::HotkeyEvent::Released);
+                    }
+                }
+            }
+        });
+        if down && (!focused || !key_down || (recording && !crate::hotkey::is_vk_down(0x86))) {
+            down = false;
+            actions.push(crate::hotkey::HotkeyEvent::Released);
+        }
+        self.ui_hotkey_down = down;
+        for ev in actions {
+            let _ = self.shared.app_tx.send(AppCommand::Hotkey(ev));
+        }
     }
 
     fn handle_capture(&mut self, ctx: &Context) {
@@ -781,7 +839,14 @@ impl DashboardApp {
         }
 
         // Support
-        let support: [(&str, Icon, Option<&str>); 2] = [
+        let meeting_active = lock(&self.shared.phase).is_meeting();
+        let meeting_label = if meeting_active {
+            "Stop meeting notes"
+        } else {
+            "Meeting notes"
+        };
+        let support: [(&str, Icon, Option<&str>); 3] = [
+            (meeting_label, Icon::Mic, if meeting_active { Some("rec") } else { None }),
             ("Shortcuts", Icon::Keyboard, None),
             ("About Grim", Icon::Info, Some("v0.2")),
         ];
@@ -841,6 +906,9 @@ impl DashboardApp {
             let resp = hint(clickable(resp, true), label);
             if resp.clicked() {
                 match label {
+                    "Meeting notes" | "Stop meeting notes" => {
+                        let _ = self.shared.app_tx.send(AppCommand::ToggleMeeting);
+                    }
                     "Shortcuts" => {
                         self.goto(View::Settings);
                     }
@@ -866,6 +934,7 @@ impl DashboardApp {
         let (label, color) = match &phase {
             Phase::Idle => ("Ready", GREEN_DOT),
             Phase::Recording { .. } => ("Listening\u{2026}", ORANGE),
+            Phase::Meeting { .. } => ("Meeting\u{2026}", ORANGE),
             Phase::Transcribing { .. } => ("Transcribing\u{2026}", BLUE),
         };
         let version = format!("v{}", env!("CARGO_PKG_VERSION"));

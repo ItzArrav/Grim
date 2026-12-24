@@ -14,6 +14,9 @@ use std::thread;
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION,
@@ -239,6 +242,7 @@ fn key_vk(name: &str) -> Option<u32> {
 /// Packed active trigger: `main_vk << 32 | required_mods`. 0 = no trigger installed.
 /// An atomic so the Settings UI can rebind the hotkey live without reinstalling the hook.
 static ACTIVE_TRIGGER: AtomicU64 = AtomicU64::new(0);
+static TRIGGER_GEN: AtomicU64 = AtomicU64::new(0);
 static EVENTS: OnceLock<Sender<HotkeyEvent>> = OnceLock::new();
 
 const IGNORE_MODS_BIT: u32 = 1 << 31;
@@ -264,6 +268,7 @@ fn unpack(raw: u64) -> Option<Trigger> {
 /// Changes the trigger at runtime (hook must already be spawned). Takes effect on the next key event.
 pub fn set_trigger(trigger: Trigger) {
     ACTIVE_TRIGGER.store(pack(trigger), Ordering::Release);
+    TRIGGER_GEN.fetch_add(1, Ordering::Release);
 }
 
 fn active_trigger() -> Option<Trigger> {
@@ -273,11 +278,16 @@ fn active_trigger() -> Option<Trigger> {
 thread_local! {
     /// True while the trigger key is held down and owned (swallowed) by us.
     static MAIN_DOWN: Cell<bool> = const { Cell::new(false) };
+    static SEEN_GEN: Cell<u64> = const { Cell::new(0) };
+}
+
+pub fn is_vk_down(vk: u32) -> bool {
+    // SAFETY: GetAsyncKeyState has no preconditions.
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
 
 fn is_down(vk: u32) -> bool {
-    // SAFETY: GetAsyncKeyState has no preconditions.
-    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+    is_vk_down(vk)
 }
 
 fn current_mods(trigger: &Trigger) -> u32 {
@@ -300,40 +310,51 @@ fn current_mods(trigger: &Trigger) -> u32 {
 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
+        let gen = TRIGGER_GEN.load(Ordering::Acquire);
+        let prev_gen = SEEN_GEN.with(|g| g.replace(gen));
+        if gen != prev_gen {
+            let was_down = MAIN_DOWN.with(|c| c.replace(false));
+            if was_down {
+                if let Some(tx) = EVENTS.get() {
+                    let _ = tx.send(HotkeyEvent::Released);
+                }
+            }
+        }
+
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
-        // Ignore synthetic input (our own SendInput text injection, remote tools, etc.).
+        // Ignore synthetic key-downs (our own SendInput text injection, remote tools, etc.).
         const LLKHF_INJECTED: u32 = 0x10;
         const LLKHF_LOWER_IL_INJECTED: u32 = 0x02;
-        if kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) == 0 {
-            if let Some(trigger) = active_trigger() {
-                let is_down_ev = wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize;
-                let is_up_ev = wparam == WM_KEYUP as usize || wparam == WM_SYSKEYUP as usize;
-                if is_down_ev || is_up_ev {
-                    let vk = kb.vkCode;
-                    if vk == trigger.main_vk {
-                        let owned = MAIN_DOWN.with(|c| c.get());
-                        if is_down_ev {
-                            if owned {
-                                // Auto-repeat while held: swallow, don't re-fire.
-                                return 1;
-                            }
-                            let mods = current_mods(&trigger);
-                            if trigger.matches_mods(mods) {
-                                MAIN_DOWN.with(|c| c.set(true));
-                                if let Some(tx) = EVENTS.get() {
-                                    let _ = tx.send(HotkeyEvent::Pressed);
-                                }
-                                return 1;
-                            }
-                            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
-                        } else if owned {
-                            MAIN_DOWN.with(|c| c.set(false));
-                            if let Some(tx) = EVENTS.get() {
-                                let _ = tx.send(HotkeyEvent::Released);
-                            }
-                            return 1;
-                        }
+        let injected = kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0;
+        if let Some(trigger) = active_trigger() {
+            let is_down_ev = wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize;
+            let is_up_ev = wparam == WM_KEYUP as usize || wparam == WM_SYSKEYUP as usize;
+            let is_f23_scan =
+                trigger.main_vk == VK_F23 && (kb.scanCode & 0xFF) == 0x6E && (kb.flags & 0x01) == 0;
+            if (is_down_ev || is_up_ev) && (kb.vkCode == trigger.main_vk || is_f23_scan) {
+                let owned = MAIN_DOWN.with(|c| c.get());
+                if is_down_ev && !injected {
+                    if owned {
+                        // Auto-repeat while held: swallow, don't re-fire.
+                        return 1;
                     }
+                    let mods_ok = trigger.ignore_mods || trigger.matches_mods(current_mods(&trigger));
+                    if mods_ok {
+                        MAIN_DOWN.with(|c| c.set(true));
+                        if let Some(tx) = EVENTS.get() {
+                            let _ = tx.send(HotkeyEvent::Pressed);
+                        }
+                        return 1;
+                    }
+                    return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+                } else if is_up_ev && owned {
+                    // Always release an owned key even if the up event carries an injected flag,
+                    // so MAIN_DOWN can never get stuck true.
+                    MAIN_DOWN.with(|c| c.set(false));
+                    if let Some(tx) = EVENTS.get() {
+                        let _ = tx.send(HotkeyEvent::Released);
+                    }
+                    return 1;
                 }
             }
         }
@@ -353,6 +374,9 @@ pub fn spawn(trigger: Trigger, tx: Sender<HotkeyEvent>) -> Result<()> {
     thread::Builder::new()
         .name("hotkey-hook".into())
         .spawn(move || unsafe {
+            // Keep the LL keyboard hook responsive even while GPU/UI work runs so Windows
+            // never drops it for exceeding LowLevelHooksTimeout.
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
             let hook = SetWindowsHookExW(
                 WH_KEYBOARD_LL,
                 Some(keyboard_hook),
@@ -555,5 +579,14 @@ mod tests {
         assert!(Trigger::parse("").is_err());
         assert!(Trigger::parse("hyper+key").is_err());
         assert!(Trigger::parse("nope").is_err());
+    }
+
+    #[test]
+    fn set_trigger_bumps_generation() {
+        let before = TRIGGER_GEN.load(Ordering::Acquire);
+        set_trigger(Trigger::parse("copilot").unwrap());
+        let after = TRIGGER_GEN.load(Ordering::Acquire);
+        assert!(after > before);
+        assert_eq!(active_trigger().unwrap().main_vk, VK_F23);
     }
 }

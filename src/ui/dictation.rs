@@ -50,7 +50,10 @@ impl DashboardApp {
         let recording = phase.is_recording();
 
         // -- head tools (right -> left): Start/Stop - [Shortcut settings] - Search --
-        let (start_label, start_icon) = if recording {
+        let meeting = phase.is_meeting();
+        let (start_label, start_icon) = if meeting {
+            ("Stop meeting", Icon::Stop)
+        } else if recording {
             ("Stop dictation", Icon::Stop)
         } else {
             ("Start dictation", Icon::Mic)
@@ -68,7 +71,12 @@ impl DashboardApp {
         )
         .clicked()
         {
-            let _ = self.shared.app_tx.send(AppCommand::Toggle);
+            let cmd = if meeting {
+                AppCommand::ToggleMeeting
+            } else {
+                AppCommand::Toggle
+            };
+            let _ = self.shared.app_tx.send(cmd);
         }
         let mut search_right = start_rect.left() - 8.0;
         if !compact {
@@ -273,7 +281,12 @@ impl DashboardApp {
             },
         );
         if rresp.clicked() {
-            let _ = self.shared.app_tx.send(AppCommand::Toggle);
+            let cmd = if meeting {
+                AppCommand::ToggleMeeting
+            } else {
+                AppCommand::Toggle
+            };
+            let _ = self.shared.app_tx.send(cmd);
         }
 
         // quote block
@@ -285,6 +298,7 @@ impl DashboardApp {
                 "hi" => "Listening - \u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}".to_string(),
                 _ => "Listening - English + \u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}".to_string(),
             },
+            Phase::Meeting { .. } => "Meeting notetaker (saving locally)".to_string(),
             Phase::Transcribing { queued } if *queued > 1 => format!("Transcribing {queued} clips"),
             Phase::Transcribing { .. } => "Transcribing".to_string(),
         };
@@ -330,6 +344,33 @@ impl DashboardApp {
             Phase::Recording { started } => {
                 let elapsed = started.elapsed();
                 let text_str = format!("Listening\u{2026}  {}", hist::fmt_clock(elapsed.as_millis() as u64));
+                let font = f_med(13.5);
+                let tw = text_width(&p, &text_str, &font);
+                let x0 = cx - tw * 0.5;
+                tracked(
+                    &p,
+                    Pos2::new(x0, body_top + 10.0),
+                    Align2::LEFT_CENTER,
+                    &text_str,
+                    font,
+                    INK,
+                    -0.05,
+                );
+                if (self.now * 1.0).fract() < 0.55 {
+                    let caret = Rect::from_min_size(
+                        Pos2::new(x0 + tw + 3.0, body_top + 10.0 - 7.5),
+                        Vec2::new(1.5, 15.0),
+                    );
+                    p.rect_filled(caret, 1, INK);
+                }
+            }
+            Phase::Meeting { started, words } => {
+                let elapsed = started.elapsed();
+                let text_str = format!(
+                    "Meeting\u{2026}  {} \u{b7} {} words",
+                    hist::fmt_clock(elapsed.as_millis() as u64),
+                    words
+                );
                 let font = f_med(13.5);
                 let tw = text_width(&p, &text_str, &font);
                 let x0 = cx - tw * 0.5;

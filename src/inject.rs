@@ -10,8 +10,8 @@ use std::mem::size_of;
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, VIRTUAL_KEY,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
 };
 
 use crate::config::OutputMethod;
@@ -19,7 +19,11 @@ use crate::config::OutputMethod;
 const VK_RETURN: u16 = 0x0D;
 const VK_TAB: u16 = 0x09;
 const VK_CONTROL: u16 = 0x11;
+const VK_A: u16 = 0x41;
+const VK_C: u16 = 0x43;
 const VK_V: u16 = 0x56;
+const VK_X: u16 = 0x58;
+const VK_Z: u16 = 0x5A;
 
 fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
@@ -119,6 +123,66 @@ fn paste_text(text: &str, restore_clipboard: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn mod_down(vk: u16) -> bool {
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+fn wait_modifiers_up() {
+    for _ in 0..15 {
+        if !mod_down(0x10) && !mod_down(0x11) && !mod_down(0x12) && !mod_down(0x5B) && !mod_down(0x5C) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Sends a Ctrl+<key> shortcut (`Z`, `A`, `C`, `X`, `V`) to the foreground window.
+pub fn send_ctrl_shortcut(vk: u16) -> Result<()> {
+    wait_modifiers_up();
+    let ctrl_scan = unsafe { MapVirtualKeyW(VK_CONTROL as u32, MAPVK_VK_TO_VSC) as u16 };
+    let key_scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
+    let events = [
+        key_input(VK_CONTROL, ctrl_scan, 0),
+        key_input(vk, key_scan, 0),
+        key_input(vk, key_scan, KEYEVENTF_KEYUP),
+        key_input(VK_CONTROL, ctrl_scan, KEYEVENTF_KEYUP),
+    ];
+    send(&events)
+}
+
+pub fn send_undo() -> Result<()> {
+    send_ctrl_shortcut(VK_Z)
+}
+
+pub fn send_select_all() -> Result<()> {
+    send_ctrl_shortcut(VK_A)
+}
+
+pub fn send_copy() -> Result<()> {
+    send_ctrl_shortcut(VK_C)
+}
+
+pub fn send_cut() -> Result<()> {
+    send_ctrl_shortcut(VK_X)
+}
+
+pub fn send_paste_shortcut() -> Result<()> {
+    send_ctrl_shortcut(VK_V)
+}
+
+/// Sends a single Enter (`VK_RETURN`) keystroke to the foreground window.
+pub fn press_enter() -> Result<()> {
+    // Wait briefly if Shift/Ctrl/Alt/Win is still settling after hotkey release so chat apps
+    // (Telegram/AyuGram, WhatsApp, Discord) don't treat Enter as Shift+Enter (newline).
+    wait_modifiers_up();
+    let scan = unsafe { MapVirtualKeyW(VK_RETURN as u32, MAPVK_VK_TO_VSC) as u16 };
+    let events = [
+        key_input(VK_RETURN, scan, 0),
+        key_input(VK_RETURN, scan, KEYEVENTF_KEYUP),
+    ];
+    send(&events)
 }
 
 /// Injects `text` into the foreground window using the configured method.
