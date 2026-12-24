@@ -188,13 +188,18 @@ impl AsrEngine {
         } else if let Some(prompt) = &self.initial_prompt {
             params.set_initial_prompt(prompt);
         }
-        // The encoder always runs a full 30 s window (1500 audio tokens), even for a
-        // two-word dictation. For a single-window clip, cap the window to the clip
-        // (+1 s margin) so short recordings don't pay for silence. Longer audio is
-        // split into 30 s windows by whisper, so it keeps the default.
+        // Bucket single-window clips into 4 fixed ctx sizes so ggml-vulkan reuses buffer/shader shapes.
         if audio_16k.len() <= 30 * 16_000 {
             let secs = audio_16k.len() as f32 / 16_000.0;
-            let audio_ctx = (((secs + 0.6).ceil() as i32) * 50).clamp(100, 1500);
+            let audio_ctx = if secs <= 4.0 {
+                250
+            } else if secs <= 9.0 {
+                500
+            } else if secs <= 15.0 {
+                800
+            } else {
+                1500
+            };
             params.set_audio_ctx(audio_ctx);
         }
 

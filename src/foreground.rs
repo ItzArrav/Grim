@@ -321,14 +321,13 @@ pub fn workspace_terms(
     let mut chosen: Option<std::path::PathBuf> = None;
     for r in &roots {
         if let Some(name) = r.file_name().and_then(|s| s.to_str()) {
-            if title_l.contains(&name.to_ascii_lowercase()) {
+            if !name.is_empty() && title_l.contains(&name.to_ascii_lowercase()) {
                 chosen = Some(r.clone());
                 break;
             }
         }
     }
-    let root = chosen.or_else(|| roots.into_iter().next());
-    let Some(root) = root else {
+    let Some(root) = chosen else {
         return Vec::new();
     };
 
@@ -341,7 +340,7 @@ pub fn workspace_terms(
         };
         for entry in rd.flatten() {
             visited += 1;
-            if visited > 180 || out.len() >= 18 {
+            if visited > 180 || out.len() >= 8 {
                 break;
             }
             let p = entry.path();

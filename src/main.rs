@@ -67,9 +67,35 @@ fn attach_parent_console() {
     }
 }
 
-/// Without a console a startup failure would be invisible, so show a message box instead.
+/// Without a console a startup failure would be invisible, so show a message box in tray/UI mode.
+/// Non-tray CLI subcommands (--file, transcribe, status, mcp, ...) print to stderr instead.
 fn report_fatal(msg: &str) {
     eprintln!("[grim] fatal: {msg}");
+    let is_cli = std::env::args().skip(1).any(|a| {
+        matches!(
+            a.as_str(),
+            "--file"
+                | "-f"
+                | "transcribe"
+                | "mcp"
+                | "status"
+                | "toggle"
+                | "dictation"
+                | "meeting"
+                | "cancel"
+                | "history"
+                | "notes"
+                | "--list-devices"
+                | "--sniff-keys"
+                | "--test-mic"
+                | "--export-icon"
+                | "--help"
+                | "-h"
+        )
+    });
+    if is_cli {
+        return;
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Console::GetConsoleWindow;
@@ -420,7 +446,7 @@ struct Core {
     last_call_platform: Option<(&'static str, Instant)>,
 }
 
-fn combined_initial_prompt(text: &config::TextConfig, language: &str) -> String {
+fn combined_initial_prompt(text: &config::TextConfig, _language: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     let base = text.initial_prompt.trim();
     if !base.is_empty() {
@@ -440,12 +466,6 @@ fn combined_initial_prompt(text: &config::TextConfig, language: &str) -> String 
         .collect();
     if !dict.is_empty() {
         parts.push(format!("Terms: {}.", dict.join(", ")));
-    }
-    if text.voice_commands && (!base.is_empty() || !language.eq_ignore_ascii_case("auto")) {
-        parts.push(
-            "Commands: enter, press enter, hit enter, send, send it, send after 30 seconds, meeting is on, meeting is over, stop meeting, scratch that."
-                .to_string(),
-        );
     }
     parts.join(" ")
 }

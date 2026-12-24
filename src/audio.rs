@@ -592,14 +592,14 @@ pub fn denoise_16k(samples: &mut [f32]) {
     }
 }
 
-/// Trims leading and trailing dead silence while preserving a 180 ms onset/tail margin.
+/// Trims leading and trailing dead silence while preserving a 250 ms onset/tail margin.
 /// Shrinks whisper's `audio_ctx` on short voice commands and prevents trailing hallucinations.
 pub fn trim_silence_16k(samples: &[f32], min_rms: f32) -> Vec<f32> {
     if samples.len() <= TARGET_RATE as usize / 2 {
         return samples.to_vec();
     }
     const STEP: usize = 320; // 20 ms at 16 kHz
-    const PAD: usize = 2880; // 180 ms guard on each side
+    const PAD: usize = 4000; // 250 ms guard on each side so soft consonants stay crisp
     let thresh = (min_rms * 1.4).max(0.001);
     let mut first_active = None;
     let mut last_active = 0usize;
@@ -905,7 +905,8 @@ mod tests {
             *s = 0.2;
         }
         let trimmed = trim_silence_16k(&audio, 0.0008);
-        assert!(trimmed.len() < 16_000);
+        assert!(trimmed.len() <= 16_000 + 320);
         assert!(trimmed.len() >= 8_000);
+        assert!(trimmed.len() < audio.len() / 2);
     }
 }

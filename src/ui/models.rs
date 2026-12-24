@@ -62,6 +62,13 @@ const CATALOG: &[CatalogModel] = &[
         blurb: "Large accuracy at turbo speed",
     },
     CatalogModel {
+        file: "ggml-large-v3-turbo-q8_0.bin",
+        display: "large-v3-turbo-q8_0",
+        size_bytes: 874_188_075,
+        ram: "~1.5 GB (est.)",
+        blurb: "8-bit quantized turbo - sharper English & accents",
+    },
+    CatalogModel {
         file: "ggml-large-v3-q5_0.bin",
         display: "large-v3-q5_0",
         size_bytes: 1_081_140_203,

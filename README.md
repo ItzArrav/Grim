@@ -142,7 +142,7 @@ max_seconds = 120
 wav_dir = ""               # e.g. "clips" to dump every recording as 16 kHz WAV
 sound_cue = true           # subtle soft chime when dictation starts and stops
 whisper_mode = false       # boost quiet whispering audio and lower silence threshold
-denoise = true             # pure-Rust RNNoise noise suppression before transcription
+denoise = false            # opt-in pure-Rust RNNoise denoiser (use for noisy rooms/raw mics)
 
 [text]
 initial_prompt = ""        # leave empty for auto language (see Hindi notes)

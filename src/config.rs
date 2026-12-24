@@ -192,7 +192,7 @@ pub struct AudioConfig {
     pub sound_cue: bool,
     /// Boost quiet whispered audio (lowers silence gate and applies bounded gain normalization).
     pub whisper_mode: bool,
-    /// Pure-Rust RNNoise denoiser before transcription (cleans fan/room noise cleanly).
+    /// Pure-Rust RNNoise denoiser before transcription (off by default; enable for noisy mics).
     pub denoise: bool,
 }
 
@@ -204,7 +204,7 @@ impl Default for AudioConfig {
             wav_dir: String::new(),
             sound_cue: true,
             whisper_mode: false,
-            denoise: true,
+            denoise: false,
         }
     }
 }
@@ -357,7 +357,7 @@ mod tests {
         assert!(back.overlay);
         assert!(back.audio.sound_cue);
         assert!(!back.audio.whisper_mode);
-        assert!(back.audio.denoise);
+        assert!(!back.audio.denoise);
         assert!(back.text.styles.is_empty());
         assert!(!back.text.hinglish_latin);
         assert_eq!(back.hotkey.paste_last, "ctrl+alt+v");
