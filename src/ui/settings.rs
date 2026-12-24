@@ -737,7 +737,7 @@ impl DashboardApp {
             &mut self.dict_input,
             Id::unique("dict_field"),
             false,
-            "Wispr Flow, AyuGram, Vulkan, ...",
+            "Kubernetes, PostgreSQL, Vulkan, ...",
         ) {
             self.draft.text.dictionary = self
                 .dict_input
@@ -776,8 +776,8 @@ impl DashboardApp {
             &mut self.draft.text.replacements,
             &mut self.repl_wrong,
             &mut self.repl_right,
-            "whisper flow",
-            "Wispr Flow",
+            "jay son",
+            "JSON",
             "repl",
         );
         y = next_y + 14.0;

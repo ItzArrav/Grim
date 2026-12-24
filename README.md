@@ -146,9 +146,9 @@ denoise = false            # opt-in pure-Rust RNNoise denoiser (use for noisy ro
 
 [text]
 initial_prompt = ""        # leave empty for auto language (see Hindi notes)
-dictionary = []            # e.g. ["Wispr Flow", "AyuGram", "Vulkan"] (biased into prompt)
+dictionary = []            # e.g. ["Kubernetes", "PostgreSQL", "Vulkan"] (biased into prompt)
 snippets = []              # e.g. [["my email", "you@example.com"]]
-replacements = []          # e.g. [["whisper flow", "Wispr Flow"]]
+replacements = []          # e.g. [["jay son", "JSON"]]
 styles = []                # e.g. [["Chat", "casual, lowercase"], ["Gmail", "warm formal email"]]
 hinglish_latin = false     # true = write Hindi/Hinglish in Latin script instead of Devanagari
 workspace_dirs = []        # extra project directories whose filenames bias Whisper in IDEs
@@ -288,7 +288,7 @@ Files: `src/main.rs` (orchestrator + CLI), `hotkey.rs` (hook + trigger parser), 
 
 ## Roadmap
 
-- **Windows, Linux desktop & Flow parity (done):** immediate/delayed Enter, web search, highlighted-text Command Mode, edit shortcuts, spoken links, loop/clause dedup, inline corrections & spoken lists, per-app writing styles, Whisper mode, Dictionary/Snippets/Replacements UI, Meeting Notetaker + loopback, autostart, floating pill + chimes, optional Cloud AI polish & summaries, and Linux (`evdev` + `xdotool`/`ydotool` + PipeWire) port.
+- **Windows & Linux desktop suite (done):** immediate/delayed Enter, web search, highlighted-text Command Mode, edit shortcuts, spoken links, loop/clause dedup, inline corrections & spoken lists, per-app writing styles, Whisper mode, Dictionary/Snippets/Replacements UI, Meeting Notetaker + loopback, autostart, floating pill + chimes, optional Cloud AI polish & summaries, and Linux (`evdev` + `xdotool`/`ydotool` + PipeWire) port.
 - **Next:** Linux floating pill window (`layer-shell` / X11 overlay) and Android companion (IME + Accessibility / MediaProjection loopback).
 
 
