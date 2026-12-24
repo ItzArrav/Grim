@@ -6,9 +6,9 @@ description = "Grim - low-memory local dictation for Windows (English + Hindi) p
 license = "MIT"
 
 [features]
-# GPU inference through whisper.cpp's Vulkan backend (Radeon 680M here).
-# Building this needs VULKAN_SDK with Include/vulkan, Lib and Bin/glslc.exe.
-gpu = ["whisper-rs/vulkan"]
+# GPU inference through transcribe.cpp's ggml Vulkan backend.
+# Building this on Windows needs VULKAN_SDK with Include/vulkan, Include/spirv, Lib, and Bin/glslc.exe.
+gpu = ["transcribe-cpp/vulkan"]
 
 [dependencies]
 anyhow = "1"
@@ -25,7 +25,7 @@ toml = "0.8"
 # Same version eframe uses; needed to mark the dashboard's winit event loop as "any thread"
 # (the dashboard lives on its own thread so the app costs nothing while it is closed).
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
-whisper-rs = "0.16"
+transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "e5570b1e4584eacfb075d245366dc22a940e0f6e", default-features = false }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = "0.29"
@@ -56,11 +56,6 @@ windows-sys = { version = "0.59", features = [
 [target.'cfg(windows)'.build-dependencies]
 # Embeds assets/grim.ico + version info into grim.exe (uses windres on the GNU toolchain).
 winresource = "0.1"
-
-# whisper-rs-sys only adds /utf-8 (an MSVC-only flag) on Windows, which breaks MinGW/GNU builds.
-# The vendored copy passes -finput-charset=UTF-8 to g++ instead. See vendor/whisper-rs-sys/build.rs.
-[patch.crates-io]
-whisper-rs-sys = { path = "vendor/whisper-rs-sys" }
 
 # Low-memory / low-CPU profile. Slow to compile once, fast and small forever.
 [profile.release]

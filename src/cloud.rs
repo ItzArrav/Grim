@@ -19,9 +19,37 @@ fn hide_window(cmd: &mut std::process::Command) {
     let _ = cmd;
 }
 
+fn validate_cloud_url(url: &str) -> Result<&str> {
+    let u = url.trim();
+    if u.is_empty() {
+        bail!("[cloud] endpoint URL is empty");
+    }
+    if u.chars().any(char::is_control) {
+        bail!("[cloud] endpoint URL contains control characters");
+    }
+    let is_https = u.starts_with("https://");
+    let is_local_http = u.starts_with("http://127.0.0.1:")
+        || u.starts_with("http://127.0.0.1/")
+        || u.starts_with("http://localhost:")
+        || u.starts_with("http://localhost/");
+    if !is_https && !is_local_http {
+        bail!("[cloud] endpoint URL must use https://");
+    }
+    Ok(u)
+}
+
+fn validate_api_key(key: &str) -> Result<&str> {
+    let k = key.trim();
+    if k.chars().any(|c| c == '"' || c == '\\' || c.is_control()) {
+        bail!("[cloud] api_key contains invalid characters");
+    }
+    Ok(k)
+}
+
 /// Uploads `audio_16k` and returns `(text, language)` (language may be empty).
 pub fn transcribe(audio_16k: &[f32], cfg: &CloudConfig, language: &str) -> Result<(String, String)> {
-    let path = std::env::temp_dir().join(format!("grim-cloud-{}.wav", std::process::id()));
+    let (file, path) = crate::asr::create_private_temp_file("grim-cloud", "wav")?;
+    drop(file);
     write_wav(&path, audio_16k)?;
     let result = request(&path, cfg, language);
     let _ = std::fs::remove_file(&path);
@@ -45,17 +73,18 @@ fn write_wav(path: &Path, audio: &[f32]) -> Result<()> {
 }
 
 fn request(path: &Path, cfg: &CloudConfig, language: &str) -> Result<(String, String)> {
-    let url = cfg.url.trim();
-    if url.is_empty() {
-        bail!("[cloud] url is empty");
-    }
+    let url = validate_cloud_url(&cfg.url)?;
+    let api_key = validate_api_key(&cfg.api_key)?;
     if cfg.model.trim().is_empty() {
         bail!("[cloud] model is empty");
     }
 
     let mut cmd = std::process::Command::new("curl");
-    cmd.args(["-sS", "--fail-with-body", "--max-time", "180", "-K", "-", "-X", "POST"])
-        .arg(url)
+    cmd.args(["-sS", "--fail-with-body", "--max-time", "180", "-K", "-", "-X", "POST"]);
+    if url.starts_with("https://") {
+        cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
+    }
+    cmd.arg(url)
         .arg("-F")
         .arg(format!("file=@{};type=audio/wav", path.display()))
         .arg("-F")
@@ -73,9 +102,9 @@ fn request(path: &Path, cfg: &CloudConfig, language: &str) -> Result<(String, St
         .spawn()
         .context("starting curl (is it on PATH?)")?;
 
-    if !cfg.api_key.trim().is_empty() {
+    if !api_key.is_empty() {
         if let Some(mut stdin) = child.stdin.take() {
-            writeln!(stdin, "header = \"Authorization: Bearer {}\"", cfg.api_key.trim())
+            writeln!(stdin, "header = \"Authorization: Bearer {}\"", api_key)
                 .context("writing curl config")?;
         }
     }
@@ -165,15 +194,12 @@ pub fn summarize_meeting(transcript: &str, cfg: &CloudConfig) -> Result<String> 
 }
 
 fn chat_completion(system: &str, user: &str, cfg: &CloudConfig, timeout_secs: &str) -> Result<String> {
-    let url = cfg.chat_url.trim();
-    if url.is_empty() {
-        bail!("[cloud] chat_url is empty");
-    }
+    let url = validate_cloud_url(&cfg.chat_url)?;
     let model = cfg.chat_model.trim();
     if model.is_empty() {
         bail!("[cloud] chat_model is empty");
     }
-    let key = cfg.api_key.trim();
+    let key = validate_api_key(&cfg.api_key)?;
     if key.is_empty() {
         bail!("[cloud] api_key is empty");
     }
@@ -187,9 +213,10 @@ fn chat_completion(system: &str, user: &str, cfg: &CloudConfig, timeout_secs: &s
         ]
     });
 
-    let body_path = std::env::temp_dir().join(format!("grim-chat-{}.json", std::process::id()));
-    std::fs::write(&body_path, serde_json::to_vec(&payload)?)
+    let (mut f, body_path) = crate::asr::create_private_temp_file("grim-chat", "json")?;
+    f.write_all(&serde_json::to_vec(&payload)?)
         .with_context(|| format!("writing {}", body_path.display()))?;
+    drop(f);
     let res = post_json(url, &body_path, key, timeout_secs);
     let _ = std::fs::remove_file(&body_path);
     let body = res?;
@@ -221,9 +248,12 @@ fn post_json(url: &str, body_path: &Path, api_key: &str, timeout_secs: &str) -> 
         "-H",
         "Content-Type: application/json",
         "--data-binary",
-    ])
-    .arg(format!("@{}", body_path.display()))
-    .arg(url);
+    ]);
+    if url.starts_with("https://") {
+        cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
+    }
+    cmd.arg(format!("@{}", body_path.display()))
+        .arg(url);
 
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -252,4 +282,21 @@ fn post_json(url: &str, body_path: &Path, api_key: &str, timeout_secs: &str) -> 
         bail!("{msg}");
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_insecure_urls_and_injected_api_keys() {
+        assert!(validate_cloud_url("https://api.groq.com/v1").is_ok());
+        assert!(validate_cloud_url("http://127.0.0.1:8080/v1").is_ok());
+        assert!(validate_cloud_url("http://evil.example.com/v1").is_err());
+        assert!(validate_cloud_url("https://api.groq.com/v1\nurl = evil").is_err());
+
+        assert!(validate_api_key("gsk_test_123456").is_ok());
+        assert!(validate_api_key("gsk_bad\"\nurl = evil").is_err());
+        assert!(validate_api_key("gsk_bad\\escape").is_err());
+    }
 }

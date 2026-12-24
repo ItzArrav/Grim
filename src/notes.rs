@@ -273,14 +273,30 @@ pub fn search_notes(config_path: &Path, query: &str, limit: usize) -> Vec<NoteHi
 /// Reads a single meeting Markdown note from `notes/`, with optional speaker filter ("You" / "Remote").
 pub fn read_note(config_path: &Path, filename: &str, speaker: Option<&str>) -> Result<String> {
     let clean_name = filename.trim();
+    let rel = Path::new(clean_name);
+    let single_normal = matches!(
+        rel.components().collect::<Vec<_>>().as_slice(),
+        [std::path::Component::Normal(_)]
+    );
+    let is_md = rel
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("md"))
+        .unwrap_or(false);
     if clean_name.is_empty()
-        || clean_name.contains('/')
-        || clean_name.contains('\\')
-        || clean_name.contains("..")
+        || !single_normal
+        || !is_md
+        || clean_name.contains(':')
+        || clean_name.chars().any(char::is_control)
     {
         anyhow::bail!("invalid meeting note filename '{filename}'");
     }
-    let path = notes_dir(config_path).join(clean_name);
+    let dir = notes_dir(config_path);
+    let base = fs::canonicalize(&dir).with_context(|| format!("missing {}", dir.display()))?;
+    let path = fs::canonicalize(base.join(clean_name))
+        .with_context(|| format!("reading {clean_name}"))?;
+    if !path.starts_with(&base) {
+        anyhow::bail!("meeting note escapes notes directory");
+    }
     let content = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let Some(spk) = speaker.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(content);
@@ -318,6 +334,11 @@ mod tests {
         let only_you = read_note(&cfg, &listed[0].filename, Some("You")).unwrap();
         assert!(only_you.contains("Vulkan build"));
         assert!(!only_you.contains("push release tag"));
+
+        assert!(read_note(&cfg, "secret.txt", None).is_err());
+        assert!(read_note(&cfg, "../secret.md", None).is_err());
+        assert!(read_note(&cfg, "note.md:stream", None).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

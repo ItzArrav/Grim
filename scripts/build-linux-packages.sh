@@ -18,7 +18,10 @@ mkdir -p "$OUT_DIR"
 STAGE_TAR="$(mktemp -d)"
 mkdir -p "$STAGE_TAR/grim-$VERSION"
 cp "$BIN_PATH" "$STAGE_TAR/grim-$VERSION/grim"
-cp README.md grim.toml "$STAGE_TAR/grim-$VERSION/" 2>/dev/null || true
+cp README.md "$STAGE_TAR/grim-$VERSION/" 2>/dev/null || true
+if [[ -f grim.example.toml ]]; then
+  cp grim.example.toml "$STAGE_TAR/grim-$VERSION/"
+fi
 tar -czf "$OUT_DIR/grim-${VERSION}-linux-${ARCH_RPM}.tar.gz" -C "$STAGE_TAR" "grim-$VERSION"
 rm -rf "$STAGE_TAR"
 

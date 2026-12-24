@@ -5,7 +5,7 @@
 //! cost nothing (no repaint, no UI memory) when the window is closed.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -102,7 +102,7 @@ impl HistoryStore {
     }
 }
 
-/// One whisper model file the user can pick (discovered from `models/` + the configured path).
+/// One local speech model file the user can pick (discovered from `models/` + the configured path).
 #[derive(Debug, Clone)]
 pub struct ModelInfo {
     /// "base-q5_1"
@@ -164,24 +164,28 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 /// (see README); the rest are estimates scaled from the file size.
 fn model_hints(display: &str) -> (String, String) {
     let d = display.to_ascii_lowercase();
-    if d.contains("tiny") {
+    if d.contains("parakeet") && d.contains("unified") {
+        ("English only — live streaming + punctuation".into(), "~1.1 GB".into())
+    } else if d.contains("parakeet") {
+        ("English Conformer ASR".into(), "~1.1 GB".into())
+    } else if d.contains("tiny") {
         ("Fastest - weak Hindi".into(), "~188 MB".into())
     } else if d.contains("base") {
         ("Balanced English, passable Hindi".into(), "~260 MB".into())
     } else if d.contains("small") {
         ("Best Hindi & Hinglish - 4x slower here".into(), "~499 MB".into())
     } else if d.contains("turbo") {
-        ("Most accurate local - 4.6x slower than small here".into(), "~1.0 GB".into())
+        ("Multilingual Whisper at turbo speed".into(), "~1.0 GB".into())
     } else if d.contains("medium") {
         ("More accurate - slow on CPU".into(), "~1.1 GB (est.)".into())
     } else if d.contains("large") {
         ("Most accurate - very slow on CPU".into(), "~2.1 GB (est.)".into())
     } else {
-        ("Multilingual whisper model".into(), String::new())
+        ("Local GGUF/Whisper speech model".into(), String::new())
     }
 }
 
-/// Lists every `*.bin` in `<config dir>/models`, plus the configured model even if it lives elsewhere.
+/// Lists every `*.gguf` and `*.bin` in `<config dir>/models`, plus the configured model even if it lives elsewhere.
 pub fn discover_models(config_path: &Path, cfg: &Config) -> Vec<ModelInfo> {
     let dir = config_path
         .parent()
@@ -194,11 +198,19 @@ pub fn discover_models(config_path: &Path, cfg: &Config) -> Vec<ModelInfo> {
     if let Ok(rd) = std::fs::read_dir(&models_dir) {
         for e in rd.flatten() {
             let p = e.path();
-            let is_bin = p
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name.starts_with("silero-vad") {
+                continue;
+            }
+            let is_model = p
                 .extension()
-                .map(|x| x.eq_ignore_ascii_case("bin"))
+                .map(|x| x.eq_ignore_ascii_case("gguf") || x.eq_ignore_ascii_case("bin"))
                 .unwrap_or(false);
-            if is_bin && p.is_file() {
+            if is_model && p.is_file() {
                 paths.push(p);
             }
         }
@@ -296,6 +308,10 @@ pub struct Shared {
     pub partial_text: Mutex<String>,
     /// Target foreground window handle captured when opening the Paste Last picker.
     pub picker_target_hwnd: Mutex<isize>,
+    /// True when the active local model supports true live streaming while holding the key.
+    pub live_streaming: Arc<AtomicBool>,
+    /// Out-of-band session id cancelled via hotkey/short-clip/UI so cancel never drops on a full channel.
+    pub cancel_session: Arc<AtomicU64>,
 }
 
 impl Shared {
@@ -329,7 +345,13 @@ impl Shared {
             overlay_tx: Mutex::new(None),
             partial_text: Mutex::new(String::new()),
             picker_target_hwnd: Mutex::new(0),
+            live_streaming: Arc::new(AtomicBool::new(false)),
+            cancel_session: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub fn is_live_streaming(&self) -> bool {
+        self.live_streaming.load(Ordering::Acquire)
     }
 
     pub fn show_paste_last(&self, target_hwnd: isize) {
@@ -465,5 +487,36 @@ pub fn mode_label(mode: crate::config::ActivationMode) -> &'static str {
     match mode {
         crate::config::ActivationMode::PushToTalk => "push to talk",
         crate::config::ActivationMode::Toggle => "toggle",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_models_includes_gguf_and_bin_and_skips_vad() {
+        let dir = std::env::temp_dir().join(format!("grim-state-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models_dir = dir.join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::write(models_dir.join("parakeet-unified-en-0.6b-Q8_0.gguf"), b"x").unwrap();
+        std::fs::write(models_dir.join("ggml-small-q5_1.bin"), b"y").unwrap();
+        std::fs::write(models_dir.join("silero-vad-v5.gguf"), b"z").unwrap();
+        std::fs::write(models_dir.join("notes.txt"), b"n").unwrap();
+
+        let cfg_path = dir.join("grim.toml");
+        let cfg = Config::default();
+        let found = discover_models(&cfg_path, &cfg);
+        let names: Vec<&str> = found.iter().map(|m| m.display.as_str()).collect();
+        assert!(names.contains(&"parakeet-unified-en-0.6b-Q8_0"));
+        assert!(names.contains(&"small-q5_1"));
+        assert!(!names.iter().any(|n| n.contains("silero-vad")));
+        assert!(!names.iter().any(|n| n.contains("notes")));
+
+        let (_, ram) = model_hints("Parakeet-Unified-En-0.6b-Q8_0");
+        assert_eq!(ram, "~1.1 GB");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -75,11 +75,7 @@ Check that the engine works without a microphone:
 | libclang (for bindgen) | LLVM (`winget install LLVM.LLVM`) |
 | CMake | bundled in WinLibs (Kitware.CMake is also installed) |
 
-**Why `vendor/whisper-rs-sys` exists:** the upstream crate passes the MSVC-only `/utf-8` flag to g++
-on Windows, emits `ggml.a` without a `lib` prefix (rustc's GNU linker can't find it), and links
-libstdc++ dynamically. The vendored copy (wired in via `[patch.crates-io]`) fixes all three so the
-release binary is a single self-contained `grim.exe` (no DLLs to ship). On an MSVC toolchain the
-patches are no-ops.
+**Self-contained Windows GPU binary (`build.rs` + `scripts/dev-env.ps1`):** `transcribe-cpp` (`ggml` + Vulkan) compiles static archives, and `build.rs` statically links `libstdc++` and `winpthread` on the Windows GNU target so `dist/grim.exe` stays a single self-contained binary with zero external MinGW runtime DLLs. On MSVC toolchains those GNU flags are no-ops.
 
 ## The dashboard
 

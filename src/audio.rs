@@ -52,6 +52,18 @@ impl Recording {
         self.total_captured.load(Ordering::Relaxed) as f32 / self.rate.max(1) as f32
     }
 
+    /// Drains completed 10 ms-aligned frames once at least `min_ms` of mono audio has arrived,
+    /// returning 16 kHz mono f32 samples while retaining vector capacity in the capture buffer.
+    pub fn drain_incremental_16k(&self, min_ms: usize) -> Option<Vec<f32>> {
+        if self.loopback.is_some() {
+            return None;
+        }
+        let mut guard = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        let chunk = drain_aligned_raw(&mut guard, self.rate, min_ms)?;
+        drop(guard);
+        Some(resample_to_16k(&chunk, self.rate))
+    }
+
     /// Drains a completed speech chunk when a natural pause (or `max_secs` cap) is reached.
     /// Returns `(mono samples, sample rate)`. When system audio loopback is active, returns mixed
     /// 16 kHz mono audio directly.
@@ -622,6 +634,21 @@ pub fn trim_silence_16k(samples: &[f32], min_rms: f32) -> Vec<f32> {
     samples[from..to].to_vec()
 }
 
+/// Drains complete 10 ms capture frames from `samples` once at least `min_ms` is buffered,
+/// preserving `samples`'s heap allocation and leaving fractional samples aligned for the next tick.
+fn drain_aligned_raw(samples: &mut Vec<f32>, rate: u32, min_ms: usize) -> Option<Vec<f32>> {
+    let min_samples = ((rate as usize) * min_ms.max(10)) / 1000;
+    if samples.len() < min_samples.max(1) {
+        return None;
+    }
+    let step = (rate as usize / 100).max(1);
+    let take_len = (samples.len() / step) * step;
+    if take_len == 0 {
+        return None;
+    }
+    Some(samples.drain(..take_len).collect())
+}
+
 /// Cheap box-filter + linear interpolation resampler to 16 kHz mono.
 /// Good enough for speech; swap for `rubato` if you ever want studio quality.
 pub fn resample_to_16k(input: &[f32], from: u32) -> Vec<f32> {
@@ -908,5 +935,30 @@ mod tests {
         assert!(trimmed.len() <= 16_000 + 320);
         assert!(trimmed.len() >= 8_000);
         assert!(trimmed.len() < audio.len() / 2);
+    }
+
+    #[test]
+    fn drain_aligned_raw_preserves_capacity_and_step_alignment() {
+        let mut buf = Vec::with_capacity(4096);
+        buf.resize(1500, 0.25);
+        // 80 ms at 48 kHz = 3840 samples -> below threshold returns None.
+        assert!(drain_aligned_raw(&mut buf, 48_000, 80).is_none());
+        assert_eq!(buf.len(), 1500);
+
+        // 4000 samples at 48 kHz = eight 10 ms (480-sample) steps = 3840 drained, 160 remainder.
+        buf.resize(4000, 0.5);
+        let cap_before = buf.capacity();
+        let drained = drain_aligned_raw(&mut buf, 48_000, 80).unwrap();
+        assert_eq!(drained.len(), 3840);
+        assert_eq!(buf.len(), 160);
+        assert!(buf.capacity() >= cap_before);
+        assert_eq!(resample_to_16k(&drained, 48_000).len(), 1280);
+
+        // 44.1 kHz 10 ms step = 441 raw -> 160 16 kHz samples cleanly.
+        let mut buf44 = vec![0.1; 4000];
+        let drained44 = drain_aligned_raw(&mut buf44, 44_100, 80).unwrap();
+        assert_eq!(drained44.len(), 441 * 9);
+        assert_eq!(buf44.len(), 4000 - 441 * 9);
+        assert_eq!(resample_to_16k(&drained44, 44_100).len(), 160 * 9);
     }
 }

@@ -4,6 +4,7 @@
 /testdata
 /grim.toml
 /yap.toml
+/api.token
 /history.jsonl
 /clips
 *.log

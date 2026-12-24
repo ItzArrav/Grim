@@ -140,7 +140,7 @@ fn run() -> Result<()> {
         let api_port = cli
             .serve_port
             .unwrap_or_else(|| if cfg.server.port > 0 { cfg.server.port } else { 7865 });
-        return run_cli_control(cmd, api_port);
+        return run_cli_control(cmd, api_port, &config_path);
     }
     let model_path = cfg.model_path(&config_path);
 
@@ -264,7 +264,7 @@ fn run() -> Result<()> {
     println!(
         "  engine  : {}",
         match cfg.model.engine {
-            config::Engine::Local => "local (whisper.cpp)".to_string(),
+            config::Engine::Local => "local (transcribe.cpp)".to_string(),
             config::Engine::FastLocal if !cfg.model.fast_cmd.trim().is_empty() => {
                 format!("fast local ({})", cfg.model.fast_cmd.trim())
             }
@@ -298,11 +298,18 @@ fn run() -> Result<()> {
 
     // 2) ASR worker thread (owns the model). Jobs are bounded so rapid clips can't grow memory;
     //    config updates go through a separate unbounded channel and apply between clips.
-    let (job_tx, job_rx) = channel::bounded::<asr::AsrJob>(16);
+    let (job_tx, job_rx) = channel::bounded::<asr::AsrMsg>(128);
     let (worker_cfg_tx, worker_cfg_rx) = channel::unbounded::<asr::WorkerConfig>();
     let (res_tx, res_rx) = channel::unbounded::<asr::WorkerResult>();
     let initial_worker_cfg = worker_config(&cfg, &model_path);
-    asr::spawn_worker(initial_worker_cfg, job_rx, worker_cfg_rx, res_tx);
+    asr::spawn_worker(
+        initial_worker_cfg,
+        Some(shared.live_streaming.clone()),
+        Some(shared.cancel_session.clone()),
+        job_rx,
+        worker_cfg_rx,
+        res_tx,
+    );
 
     let mut core = Core {
         shared: shared.clone(),
@@ -325,7 +332,9 @@ fn run() -> Result<()> {
     }
 
     loop {
-        let mut tick = if core.should_poll_chunks() {
+        let mut tick = if core.should_poll_live_stream() {
+            Duration::from_millis(LIVE_POLL_MS)
+        } else if core.should_poll_chunks() {
             Duration::from_millis(150)
         } else {
             Duration::from_secs(3)
@@ -376,6 +385,8 @@ fn run() -> Result<()> {
 const CHUNK_MIN_SECS: f32 = 8.0;
 const CHUNK_MAX_SECS: f32 = 14.0;
 const CHUNK_PAUSE_MS: u32 = 320;
+const LIVE_POLL_MS: u64 = 60;
+const MIN_STREAM_CHUNK_MS: usize = 80;
 
 struct ActiveSession {
     id: u64,
@@ -389,8 +400,12 @@ struct ActiveSession {
     prompt_override: Option<String>,
     model: String,
     total_audio_ms: u64,
+    max_rms: f32,
+    pending_pcm: Vec<f32>,
     wav_chunks: Vec<Vec<f32>>,
     is_meeting: bool,
+    live_streaming: bool,
+    stream_failed: bool,
 }
 
 struct ActiveMeeting {
@@ -435,7 +450,7 @@ struct Core {
     shared: Arc<Shared>,
     cfg: Config,
     config_path: PathBuf,
-    job_tx: channel::Sender<asr::AsrJob>,
+    job_tx: channel::Sender<asr::AsrMsg>,
     worker_cfg_tx: channel::Sender<asr::WorkerConfig>,
     next_session_id: u64,
     active: Option<ActiveSession>,
@@ -478,6 +493,7 @@ fn worker_config(cfg: &Config, model_path: &Path) -> asr::WorkerConfig {
         threads: cfg.model.threads,
         language: cfg.model.language.clone(),
         initial_prompt: combined_initial_prompt(&cfg.text, &cfg.model.language),
+        dictionary: cfg.text.dictionary.clone(),
         flash_attn: cfg.model.flash_attn,
         use_gpu: cfg.model.use_gpu,
         beam_size: cfg.model.beam_size,
@@ -487,6 +503,43 @@ fn worker_config(cfg: &Config, model_path: &Path) -> asr::WorkerConfig {
 }
 
 impl Core {
+    fn should_poll_live_stream(&self) -> bool {
+        self.active
+            .as_ref()
+            .map(|a| !a.is_meeting && a.live_streaming && !a.stream_failed)
+            .unwrap_or(false)
+    }
+
+    fn cancel_live_stream(&self, session_id: u64) {
+        self.shared
+            .cancel_session
+            .store(session_id, Ordering::Release);
+        let _ = self
+            .job_tx
+            .try_send(asr::AsrMsg::StreamCancel { session_id });
+    }
+
+    fn record_pending_finish(
+        &mut self,
+        id: u64,
+        app: String,
+        hwnd: isize,
+        site: Option<&'static str>,
+        meeting_platform: Option<&'static str>,
+        model: &str,
+        total_audio_ms: u64,
+        final_seq: usize,
+    ) {
+        let pend = self.ensure_pending_session(id, &app, hwnd, site, meeting_platform, model);
+        pend.app = app;
+        pend.hwnd = hwnd;
+        pend.site = site;
+        pend.meeting_platform = meeting_platform;
+        pend.total_audio_ms = total_audio_ms;
+        pend.stop_at = Some(Instant::now());
+        pend.final_seq = Some(final_seq);
+    }
+
     fn should_poll_chunks(&self) -> bool {
         self.active
             .as_ref()
@@ -678,7 +731,15 @@ impl Core {
                         format!("{base} Project files: {joined}.")
                     })
                 };
-                let model = asr::model_display_name(&self.cfg.model_path(&self.config_path));
+                let model_path = self.cfg.model_path(&self.config_path);
+                let model = asr::model_display_name(&model_path);
+                let wants_live = self.cfg.model.engine == config::Engine::Local
+                    && self.shared.is_live_streaming();
+                let live_streaming = wants_live
+                    && self
+                        .job_tx
+                        .try_send(asr::AsrMsg::StreamBegin { session_id: id })
+                        .is_ok();
                 self.shared.set_partial_text("");
                 self.active = Some(ActiveSession {
                     id,
@@ -692,8 +753,12 @@ impl Core {
                     prompt_override,
                     model,
                     total_audio_ms: 0,
+                    max_rms: 0.0,
+                    pending_pcm: Vec::new(),
                     wav_chunks: Vec::new(),
                     is_meeting: false,
+                    live_streaming,
+                    stream_failed: false,
                 });
                 overlay::play_cue(true, self.cfg.audio.sound_cue);
                 self.refresh_phase();
@@ -790,8 +855,12 @@ impl Core {
                     prompt_override: None,
                     model,
                     total_audio_ms: 0,
+                    max_rms: 0.0,
+                    pending_pcm: Vec::new(),
                     wav_chunks: Vec::new(),
                     is_meeting: true,
+                    live_streaming: false,
+                    stream_failed: false,
                 });
                 let suffix = match (plat, loopback_on) {
                     (Some(p), true) => format!(" ({p} + system audio)"),
@@ -851,13 +920,13 @@ impl Core {
             tail_ms += (mic_16k.len() as u64 * 1000) / audio::TARGET_RATE as u64;
             if self
                 .job_tx
-                .try_send(asr::AsrJob {
+                .try_send(asr::AsrMsg::OneShot(asr::AsrJob {
                     session_id: act.id,
                     seq,
                     audio_16k: mic_16k,
                     speaker: if has_lb { Some("You") } else { None },
                     prompt_override: None,
-                })
+                }))
                 .is_ok()
             {
                 sent_any = true;
@@ -880,13 +949,13 @@ impl Core {
                 tail_ms += (lb_16k.len() as u64 * 1000) / audio::TARGET_RATE as u64;
                 if self
                     .job_tx
-                    .try_send(asr::AsrJob {
+                    .try_send(asr::AsrMsg::OneShot(asr::AsrJob {
                         session_id: act.id,
                         seq,
                         audio_16k: lb_16k,
                         speaker: Some("Remote"),
                         prompt_override: None,
-                    })
+                    }))
                     .is_ok()
                 {
                     sent_any = true;
@@ -899,13 +968,13 @@ impl Core {
             last_seq = seq;
             if self
                 .job_tx
-                .try_send(asr::AsrJob {
+                .try_send(asr::AsrMsg::OneShot(asr::AsrJob {
                     session_id: act.id,
                     seq,
                     audio_16k: Vec::new(),
                     speaker: None,
                     prompt_override: None,
-                })
+                }))
                 .is_err()
             {
                 if let Some(m) = self.meeting.take() {
@@ -974,13 +1043,13 @@ impl Core {
                 let seq = act.next_seq;
                 if self
                     .job_tx
-                    .try_send(asr::AsrJob {
+                    .try_send(asr::AsrMsg::OneShot(asr::AsrJob {
                         session_id: act.id,
                         seq,
                         audio_16k: mic_16k,
                         speaker: if has_lb { Some("You") } else { None },
                         prompt_override: None,
-                    })
+                    }))
                     .is_ok()
                 {
                     act.next_seq += 1;
@@ -1004,13 +1073,13 @@ impl Core {
                     let seq = act.next_seq;
                     if self
                         .job_tx
-                        .try_send(asr::AsrJob {
+                        .try_send(asr::AsrMsg::OneShot(asr::AsrJob {
                             session_id: act.id,
                             seq,
                             audio_16k: lb_16k,
                             speaker: Some("Remote"),
                             prompt_override: None,
-                        })
+                        }))
                         .is_ok()
                     {
                         act.next_seq += 1;
@@ -1018,6 +1087,38 @@ impl Core {
                         if let Some(m) = self.meeting.as_mut() {
                             m.total_audio_ms = act.total_audio_ms;
                         }
+                    }
+                }
+            }
+            return;
+        }
+        if act.live_streaming {
+            if let Some(audio16k) = act.recorder.drain_incremental_16k(MIN_STREAM_CHUNK_MS) {
+                act.max_rms = act.max_rms.max(audio::rms(&audio16k));
+                if !self.cfg.audio.wav_dir.trim().is_empty() {
+                    act.wav_chunks.push(audio16k.clone());
+                }
+                let audio_ms = (audio16k.len() as u64 * 1000) / audio::TARGET_RATE as u64;
+                act.total_audio_ms += audio_ms;
+                act.pending_pcm.extend_from_slice(&audio16k);
+            }
+            if !act.pending_pcm.is_empty() {
+                let batch = std::mem::take(&mut act.pending_pcm);
+                match self.job_tx.try_send(asr::AsrMsg::StreamChunk {
+                    session_id: act.id,
+                    audio_16k: batch,
+                }) {
+                    Ok(()) => {}
+                    Err(channel::TrySendError::Full(asr::AsrMsg::StreamChunk {
+                        audio_16k,
+                        ..
+                    })) => {
+                        act.pending_pcm = audio_16k;
+                    }
+                    Err(channel::TrySendError::Full(_)) => {}
+                    Err(channel::TrySendError::Disconnected(_)) => {
+                        act.stream_failed = true;
+                        eprintln!("[grim] asr worker disconnected during live stream");
                     }
                 }
             }
@@ -1054,13 +1155,13 @@ impl Core {
         let model = act.model.clone();
         let secs = audio16k.len() as f32 / audio::TARGET_RATE as f32;
         println!("\u{2026} streaming chunk #{} ({secs:.1}s)", seq + 1);
-        match self.job_tx.try_send(asr::AsrJob {
+        match self.job_tx.try_send(asr::AsrMsg::OneShot(asr::AsrJob {
             session_id: id,
             seq,
             audio_16k: audio16k,
             speaker: None,
             prompt_override,
-        }) {
+        })) {
             Ok(()) => {
                 act.next_seq += 1;
                 act.total_audio_ms += audio_ms;
@@ -1083,7 +1184,7 @@ impl Core {
             self.stop_meeting();
             return;
         }
-        let Some(act) = self.active.take() else {
+        let Some(mut act) = self.active.take() else {
             return;
         };
         let captured_secs = act.recorder.total_secs();
@@ -1092,7 +1193,20 @@ impl Core {
         let elapsed_secs = act.started_at.elapsed().as_secs_f32();
         let recorded_for = elapsed_secs.max(captured_secs);
 
-        if act.next_seq == 0 && (recorded_for < 0.35 || mono.len() < (rate as usize / 3)) {
+        if act.stream_failed {
+            self.shared.set_partial_text("");
+            self.refresh_phase();
+            return;
+        }
+
+        if act.next_seq == 0
+            && (recorded_for < 0.35
+                || (!act.live_streaming && mono.len() < (rate as usize / 3)))
+        {
+            if act.live_streaming {
+                self.cancel_live_stream(act.id);
+            }
+            self.shared.set_partial_text("");
             eprintln!("[grim] clip too short ({recorded_for:.2}s) \u{2014} ignored");
             self.shared
                 .notice(NoticeKind::Info, "Too short \u{2014} hold the key while you speak");
@@ -1101,21 +1215,30 @@ impl Core {
         }
 
         let mut audio16k = audio::resample_to_16k(&mono, rate);
-        if self.cfg.audio.denoise && !audio16k.is_empty() {
+        if !act.live_streaming && self.cfg.audio.denoise && !audio16k.is_empty() {
             audio::denoise_16k(&mut audio16k);
         }
         let min_rms = if self.cfg.audio.whisper_mode { 0.00018 } else { 0.0008 };
-        let tail_silent = audio16k.len() < (audio::TARGET_RATE as usize / 3)
-            || audio::rms(&audio16k) < min_rms;
-        if !tail_silent {
+        let tail_rms = audio::rms(&audio16k);
+        let tail_silent = audio16k.len() < (audio::TARGET_RATE as usize / 3) || tail_rms < min_rms;
+        if !act.live_streaming && !tail_silent {
             audio16k = audio::trim_silence_16k(&audio16k, min_rms);
             if self.cfg.audio.whisper_mode {
                 audio::boost_quiet_audio(&mut audio16k);
             }
         }
 
-        if act.next_seq == 0 && tail_silent {
-            let level = audio::rms(&audio16k);
+        let clip_silent = if act.live_streaming {
+            act.max_rms.max(tail_rms) < min_rms
+        } else {
+            act.next_seq == 0 && tail_silent
+        };
+        if clip_silent {
+            if act.live_streaming {
+                self.cancel_live_stream(act.id);
+            }
+            self.shared.set_partial_text("");
+            let level = act.max_rms.max(tail_rms);
             eprintln!("[grim] clip is silent (rms {level:.5}) - ignored");
             let dev = if self.cfg.audio.device.trim().is_empty() {
                 audio::default_input_device_name().unwrap_or_else(|| "default microphone".into())
@@ -1161,15 +1284,25 @@ impl Core {
             }
         }
 
-        let job_audio = if act.next_seq > 0 && tail_silent {
+        let mut pending_pcm = std::mem::take(&mut act.pending_pcm);
+        let tail_audio = if !act.live_streaming && act.next_seq > 0 && tail_silent {
             Vec::new()
         } else {
             audio16k
         };
-        let tail_ms = (job_audio.len() as u64 * 1000) / audio::TARGET_RATE as u64;
+        let tail_ms = (tail_audio.len() as u64 * 1000) / audio::TARGET_RATE as u64;
+        let job_audio = if act.live_streaming && !pending_pcm.is_empty() {
+            pending_pcm.extend_from_slice(&tail_audio);
+            pending_pcm
+        } else {
+            tail_audio
+        };
         let seq = act.next_seq;
         let secs = job_audio.len() as f32 / audio::TARGET_RATE as f32;
-        if act.next_seq == 0 {
+        if act.live_streaming {
+            let total_secs = (act.total_audio_ms + tail_ms) as f32 / 1000.0;
+            println!("\u{2026} finalizing {total_secs:.1}s live stream");
+        } else if act.next_seq == 0 {
             println!("\u{2026} transcribing {secs:.1}s of audio");
         } else if !job_audio.is_empty() {
             println!("\u{2026} transcribing final chunk #{} ({secs:.1}s)", seq + 1);
@@ -1194,49 +1327,80 @@ impl Core {
         let prompt_override = act.prompt_override;
         let model = act.model;
         let total_audio_ms = act.total_audio_ms + tail_ms;
-        match self.job_tx.try_send(asr::AsrJob {
-            session_id: id,
-            seq,
-            audio_16k: job_audio,
-            speaker: None,
-            prompt_override,
-        }) {
-            Ok(()) => {
-                let pend =
-                    self.ensure_pending_session(id, &app, hwnd, site, meeting_platform, &model);
-                pend.app = app;
-                pend.hwnd = hwnd;
-                pend.site = site;
-                pend.meeting_platform = meeting_platform;
-                pend.total_audio_ms = total_audio_ms;
-                pend.stop_at = Some(Instant::now());
-                pend.final_seq = Some(seq);
-            }
-            Err(channel::TrySendError::Full(_)) => {
-                if act.next_seq > 0 {
-                    let pend = self.ensure_pending_session(
+        if act.live_streaming {
+            let msg = asr::AsrMsg::StreamFinish {
+                session_id: id,
+                tail_16k: job_audio,
+                prompt_override,
+            };
+            match self.job_tx.send_timeout(msg, Duration::from_millis(150)) {
+                Ok(()) => {
+                    self.record_pending_finish(
                         id,
-                        &app,
+                        app,
                         hwnd,
                         site,
                         meeting_platform,
                         &model,
+                        total_audio_ms,
+                        0,
                     );
-                    pend.app = app;
-                    pend.hwnd = hwnd;
-                    pend.site = site;
-                    pend.meeting_platform = meeting_platform;
-                    pend.stop_at = Some(Instant::now());
-                    pend.final_seq = Some(act.next_seq - 1);
-                } else {
-                    eprintln!("[grim] transcription backlog is full \u{2014} clip dropped");
+                }
+                Err(channel::SendTimeoutError::Timeout(_)) => {
+                    self.cancel_live_stream(id);
+                    self.shared.set_partial_text("");
+                    eprintln!("[grim] live stream backlog saturated - clip cancelled");
                     self.shared
-                        .notice(NoticeKind::Info, "Still transcribing \u{2014} clip dropped");
+                        .notice(NoticeKind::Info, "ASR busy - live clip dropped");
+                }
+                Err(channel::SendTimeoutError::Disconnected(_)) => {
+                    self.shared.set_partial_text("");
+                    eprintln!("[grim] asr worker is gone");
                 }
             }
-            Err(channel::TrySendError::Disconnected(_)) => {
-                self.sessions.remove(&id);
-                eprintln!("[grim] asr worker is gone");
+        } else {
+            let msg = asr::AsrMsg::OneShot(asr::AsrJob {
+                session_id: id,
+                seq,
+                audio_16k: job_audio,
+                speaker: None,
+                prompt_override,
+            });
+            match self.job_tx.try_send(msg) {
+                Ok(()) => {
+                    self.record_pending_finish(
+                        id,
+                        app,
+                        hwnd,
+                        site,
+                        meeting_platform,
+                        &model,
+                        total_audio_ms,
+                        seq,
+                    );
+                }
+                Err(channel::TrySendError::Full(_)) => {
+                    if act.next_seq > 0 {
+                        self.record_pending_finish(
+                            id,
+                            app,
+                            hwnd,
+                            site,
+                            meeting_platform,
+                            &model,
+                            total_audio_ms,
+                            act.next_seq - 1,
+                        );
+                    } else {
+                        eprintln!("[grim] transcription backlog is full \u{2014} clip dropped");
+                        self.shared
+                            .notice(NoticeKind::Info, "Still transcribing \u{2014} clip dropped");
+                    }
+                }
+                Err(channel::TrySendError::Disconnected(_)) => {
+                    self.sessions.remove(&id);
+                    eprintln!("[grim] asr worker is gone");
+                }
             }
         }
         self.refresh_phase();
@@ -1266,7 +1430,9 @@ impl Core {
                 self.refresh_phase();
                 return;
             }
-            if act.next_seq > 0 {
+            if act.live_streaming {
+                self.cancel_live_stream(act.id);
+            } else if act.next_seq > 0 {
                 let id = act.id;
                 let pend = self.ensure_pending_session(
                     id,
@@ -1278,13 +1444,13 @@ impl Core {
                 );
                 pend.cancelled = true;
                 pend.final_seq = Some(act.next_seq);
-                let _ = self.job_tx.try_send(asr::AsrJob {
+                let _ = self.job_tx.try_send(asr::AsrMsg::OneShot(asr::AsrJob {
                     session_id: id,
                     seq: act.next_seq,
                     audio_16k: Vec::new(),
                     speaker: None,
                     prompt_override: None,
-                });
+                }));
             }
             self.shared.set_partial_text("");
             eprintln!("[grim] recording cancelled");
@@ -1301,15 +1467,43 @@ impl Core {
     }
 
     fn on_result(&mut self, res: asr::WorkerResult) {
-        if self.meeting.as_ref().map(|m| m.id == res.session_id).unwrap_or(false) {
-            self.on_meeting_result(res);
+        let (session_id, outcome) = match res {
+            asr::WorkerResult::Partial { session_id, text } => {
+                let keep = self
+                    .active
+                    .as_ref()
+                    .map(|a| a.id == session_id && !a.is_meeting)
+                    .unwrap_or(false)
+                    || self
+                        .sessions
+                        .get(&session_id)
+                        .map(|p| !p.cancelled)
+                        .unwrap_or(false);
+                if keep {
+                    let cleaned_partial = postprocess::clean(&text, &self.cfg.text);
+                    self.shared.set_partial_text(&cleaned_partial);
+                }
+                return;
+            }
+            asr::WorkerResult::Complete {
+                session_id,
+                outcome,
+            } => (session_id, outcome),
+        };
+        if self
+            .meeting
+            .as_ref()
+            .map(|m| m.id == session_id)
+            .unwrap_or(false)
+        {
+            self.on_meeting_result(outcome);
             return;
         }
-        match res.outcome {
+        match outcome {
             Ok(tr) => {
                 let seq = tr.seq;
                 let mut partial_preview = String::new();
-                let ready = if let Some(pend) = self.sessions.get_mut(&res.session_id) {
+                let ready = if let Some(pend) = self.sessions.get_mut(&session_id) {
                     if pend.chunks.len() <= seq {
                         pend.chunks.resize_with(seq + 1, || None);
                     }
@@ -1337,7 +1531,7 @@ impl Core {
                     return;
                 }
                 self.shared.set_partial_text("");
-                let Some(pend) = self.sessions.remove(&res.session_id) else {
+                let Some(pend) = self.sessions.remove(&session_id) else {
                     return;
                 };
                 if pend.cancelled {
@@ -1647,7 +1841,12 @@ impl Core {
                 }
             }
             Err(e) => {
-                self.sessions.remove(&res.session_id);
+                if let Some(act) = self.active.as_mut().filter(|a| a.id == session_id && !a.is_meeting) {
+                    act.stream_failed = true;
+                    act.pending_pcm.clear();
+                    self.shared.set_partial_text("");
+                }
+                self.sessions.remove(&session_id);
                 eprintln!("! {e}");
                 self.shared
                     .notice(NoticeKind::Error, format!("Transcription failed: {e}"));
@@ -1656,11 +1855,11 @@ impl Core {
         self.refresh_phase();
     }
 
-    fn on_meeting_result(&mut self, res: asr::WorkerResult) {
+    fn on_meeting_result(&mut self, outcome: std::result::Result<asr::Transcript, String>) {
         let Some(mut m) = self.meeting.take() else {
             return;
         };
-        match res.outcome {
+        match outcome {
             Ok(tr) => {
                 m.received += 1;
                 m.total_asr_ms += tr.transcribe_ms;
@@ -2035,11 +2234,34 @@ fn parse_args() -> Result<Cli> {
     Ok(cli)
 }
 
-fn run_cli_control(cmd: CliControl, port: u16) -> Result<()> {
+fn percent_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn run_cli_control(cmd: CliControl, port: u16, config_path: &std::path::Path) -> Result<()> {
     use std::io::{Read, Write};
     if port == 0 {
         anyhow::bail!("local HTTP server is disabled ([server] port = 0); pass --serve <port> or enable it in grim.toml");
     }
+    let token = server::read_token(config_path).with_context(|| {
+        format!(
+            "reading local API token near {} (is Grim running?)",
+            config_path.display()
+        )
+    })?;
     let (method, path) = match &cmd {
         CliControl::Status => ("GET", "/status".to_string()),
         CliControl::Toggle => ("POST", "/toggle".to_string()),
@@ -2047,7 +2269,7 @@ fn run_cli_control(cmd: CliControl, port: u16) -> Result<()> {
         CliControl::Cancel => ("POST", "/cancel".to_string()),
         CliControl::History(n) => ("GET", format!("/history?limit={n}")),
         CliControl::Notes(Some(q)) => {
-            let encoded = q.replace(' ', "+");
+            let encoded = percent_encode_query(q);
             ("GET", format!("/notes?q={encoded}"))
         }
         CliControl::Notes(None) => ("GET", "/notes".to_string()),
@@ -2055,7 +2277,9 @@ fn run_cli_control(cmd: CliControl, port: u16) -> Result<()> {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).with_context(|| {
         format!("cannot connect to Grim on 127.0.0.1:{port} (is Grim running?)")
     })?;
-    let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
     stream.write_all(req.as_bytes())?;
     let mut raw = String::new();
     stream.read_to_string(&mut raw)?;
@@ -2132,6 +2356,7 @@ fn transcribe_file(cfg: &Config, model_path: &std::path::Path, wav: &std::path::
             threads: cfg.model.threads,
             language: cfg.model.language.clone(),
             initial_prompt: combined_initial_prompt(&cfg.text, &cfg.model.language),
+            dictionary: cfg.text.dictionary.clone(),
             flash_attn: cfg.model.flash_attn,
             use_gpu: cfg.model.use_gpu,
             beam_size: cfg.model.beam_size,
@@ -2191,5 +2416,13 @@ mod tests {
         assert!(!p.is_ready());
         p.chunks.push(Some(chunk(1, "How are you?", 400)));
         assert!(p.is_ready());
+    }
+
+    #[test]
+    fn percent_encode_query_escapes_param_delimiters() {
+        assert_eq!(
+            percent_encode_query("hello &file=../secret"),
+            "hello+%26file%3D..%2Fsecret"
+        );
     }
 }

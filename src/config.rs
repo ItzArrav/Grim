@@ -115,13 +115,13 @@ pub enum ActivationMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelConfig {
-    /// "local" (whisper.cpp on this machine) or "cloud" (OpenAI-compatible endpoint, see [cloud]).
+    /// "local" (transcribe.cpp offline/streaming on this machine) or "cloud" (OpenAI-compatible endpoint, see [cloud]).
     pub engine: Engine,
-    /// Path to a ggml whisper model. Relative paths are resolved against the config file's folder.
+    /// Path to a local GGUF/ggml speech model. Relative paths are resolved against the config file's folder.
     pub path: String,
-    /// "auto", "en" or "hi". "auto" lets whisper detect the language per clip.
+    /// "auto", "en" or "hi". "auto" lets multilingual models detect the language per clip.
     pub language: String,
-    /// Worker threads for whisper. Keep this low (4) so the rest of the system stays responsive.
+    /// CPU worker threads for offline models (Vulkan GPU automatically pins threads = 1).
     pub threads: usize,
     /// Unload the model after this many minutes without dictation. 0 = keep it resident.
     pub unload_after_minutes: u64,
@@ -140,7 +140,7 @@ impl Default for ModelConfig {
     fn default() -> Self {
         Self {
             engine: Engine::Local,
-            path: "models/ggml-base-q5_1.bin".into(),
+            path: "models/parakeet-unified-en-0.6b-Q8_0.gguf".into(),
             language: "auto".into(),
             threads: 4,
             unload_after_minutes: 0,
@@ -362,6 +362,7 @@ mod tests {
         assert!(!back.text.hinglish_latin);
         assert_eq!(back.hotkey.paste_last, "ctrl+alt+v");
         assert_eq!(back.server.port, 7865);
+        assert_eq!(back.model.path, "models/parakeet-unified-en-0.6b-Q8_0.gguf");
     }
 
     #[test]
