@@ -308,3 +308,19 @@ Files: `src/main.rs` (orchestrator + CLI), `hotkey.rs` (hook + trigger parser), 
 The dashboard is created on demand and destroyed on close, but Windows keeps the OpenGL
 driver's DLL pages mapped in the process after first use, so the post-dashboard floor is higher
 than a fresh start. A restarted grim is back to ~12 MB.
+
+## Quantitative Evaluation
+
+Controlled benchmark across `6` quantized Whisper / backend configurations (`3` clips, `18` release runs via [`scripts/eval-metrics.ps1`](scripts/eval-metrics.ps1); full methodology and ablation analysis in [`docs/EVALUATION.md`](docs/EVALUATION.md)):
+
+| Configuration | WER (%) | CER (%) | Avg Load (ms) | Avg Decode (ms) | RTF | Peak RSS (MB) |
+|---|---:|---:|---:|---:|---:|---:|
+| `tiny-q5_1 (GPU, beam=5)` | `3.57` | `3.38` | `261` | `490` | `0.038` | `340.6` |
+| `base-q5_1 (GPU, beam=5)` | `3.57` | `2.93` | `312` | `635` | `0.049` | `438.8` |
+| `base-q8_0 (GPU, beam=5)` | `3.57` | `2.93` | `316` | `671` | `0.052` | `469.4` |
+| `large-v3-turbo (CPU, beam=5)` | `3.57` | `3.15` | `441` | `17,413` | `1.358` | `1,037.8` |
+| `large-v3-turbo (GPU, beam=5)` | `3.57` | `3.15` | `775` | `3,139` | `0.245` | `1,204.3` |
+| `large-v3-turbo (GPU, beam=1)` (`fast_local`) | `3.57` | `3.15` | `678` | `2,440` | `0.190` | `1,122.2` |
+
+- **Vulkan GPU + greedy speedup:** `use_gpu = true` improves `large-v3-turbo` decode speed **`5.55x`** (`17,413 ms -> 3,139 ms`), and `fast_local` (`beam = 1`) reaches **`7.14x`** (`2,440 ms`, `RTF = 0.190`) with identical WER/CER on the reference corpus.
+- **Automated unit test suite:** `cargo test --locked` -> **`49 passed`**, `0 failed`, `0 ignored`.

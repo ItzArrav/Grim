@@ -1,0 +1,56 @@
+[
+    {
+        "Config":  "tiny-q5_1 (GPU, beam=5)",
+        "WER_pct":  3.57,
+        "CER_pct":  3.38,
+        "AvgLoad_ms":  261,
+        "AvgDecode_ms":  490,
+        "RTF":  0.038,
+        "PeakRSS_MB":  340.6
+    },
+    {
+        "Config":  "base-q5_1 (GPU, beam=5)",
+        "WER_pct":  3.57,
+        "CER_pct":  2.93,
+        "AvgLoad_ms":  312,
+        "AvgDecode_ms":  635,
+        "RTF":  0.049,
+        "PeakRSS_MB":  438.8
+    },
+    {
+        "Config":  "base-q8_0 (GPU, beam=5)",
+        "WER_pct":  3.57,
+        "CER_pct":  2.93,
+        "AvgLoad_ms":  316,
+        "AvgDecode_ms":  671,
+        "RTF":  0.052,
+        "PeakRSS_MB":  469.4
+    },
+    {
+        "Config":  "large-v3-turbo (CPU, beam=5)",
+        "WER_pct":  3.57,
+        "CER_pct":  3.15,
+        "AvgLoad_ms":  441,
+        "AvgDecode_ms":  17413,
+        "RTF":  1.358,
+        "PeakRSS_MB":  1037.8
+    },
+    {
+        "Config":  "large-v3-turbo (GPU, beam=5)",
+        "WER_pct":  3.57,
+        "CER_pct":  3.15,
+        "AvgLoad_ms":  775,
+        "AvgDecode_ms":  3139,
+        "RTF":  0.245,
+        "PeakRSS_MB":  1204.3
+    },
+    {
+        "Config":  "large-v3-turbo (GPU, beam=1)",
+        "WER_pct":  3.57,
+        "CER_pct":  3.15,
+        "AvgLoad_ms":  678,
+        "AvgDecode_ms":  2440,
+        "RTF":  0.19,
+        "PeakRSS_MB":  1122.2
+    }
+]
