@@ -53,7 +53,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 # Embeds assets/grim.ico + version info into grim.exe (uses windres on the GNU toolchain).
 winresource = "0.1"
 

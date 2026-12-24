@@ -168,7 +168,8 @@ fn run() -> Result<()> {
     })?;
 
     // Single instance: a second `grim` (or double-click) opens the running instance's dashboard.
-    let primary = match try_become_primary() {
+    #[allow(unused_mut)]
+    let mut primary = match try_become_primary() {
         Some(handles) => handles,
         None => {
             signal_existing_show();
