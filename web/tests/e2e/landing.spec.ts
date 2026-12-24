@@ -71,7 +71,7 @@ test('loads cleanly with zero console/page/network errors, hero canvas, and rede
   });
   await page.waitForTimeout(550);
   const illuminatedOp = await page.locator('#manifesto .manifesto-word').first().evaluate((el) => {
-    return Number.parseFloat(getComputedStyle(el).getPropertyValue('--word-opacity'));
+    return Number.parseFloat(getComputedStyle(el).opacity);
   });
   expect(illuminatedOp).toBeGreaterThan(0.7);
   await page.screenshot({ path: join(ARTIFACTS_DIR, 'manifesto-scroll.png') });
@@ -96,7 +96,16 @@ test('loads cleanly with zero console/page/network errors, hero canvas, and rede
   await page.screenshot({ path: join(ARTIFACTS_DIR, 'dashboard-showcase.png') });
 
   const dashScale = await page.locator('#dashboard [data-zoom="spotlight"]').evaluate((el) => {
-    return Number.parseFloat(getComputedStyle(el).getPropertyValue('--z-scale'));
+    const t = getComputedStyle(el).transform;
+    if (!t || t === 'none') {
+      return 1;
+    }
+    const m = /^matrix\(([^)]+)\)$/.exec(t);
+    if (!m?.[1]) {
+      return 1;
+    }
+    const [a = 1, b = 0] = m[1].split(',').map((v) => Number.parseFloat(v.trim()));
+    return Math.hypot(a, b);
   });
   expect(Number.isFinite(dashScale)).toBe(true);
   expect(dashScale).toBeGreaterThanOrEqual(0.91);
@@ -107,7 +116,16 @@ test('loads cleanly with zero console/page/network errors, hero canvas, and rede
   });
   await page.waitForTimeout(900);
   const benchScale = await page.locator('#benchmarks [data-zoom="spotlight"]').evaluate((el) => {
-    return Number.parseFloat(getComputedStyle(el).getPropertyValue('--z-scale'));
+    const t = getComputedStyle(el).transform;
+    if (!t || t === 'none') {
+      return 1;
+    }
+    const m = /^matrix\(([^)]+)\)$/.exec(t);
+    if (!m?.[1]) {
+      return 1;
+    }
+    const [a = 1, b = 0] = m[1].split(',').map((v) => Number.parseFloat(v.trim()));
+    return Math.hypot(a, b);
   });
   expect(Number.isFinite(benchScale)).toBe(true);
   expect(benchScale).toBeGreaterThanOrEqual(0.91);
@@ -286,18 +304,33 @@ test('scrolls smoothly with mouse wheel and updates scroll-driven vars cleanly',
   }
 
   const metrics = await page.evaluate(() => {
+    const readScaleX = (el: Element | null): number => {
+      if (!el) {
+        return Number.NaN;
+      }
+      const t = getComputedStyle(el).transform;
+      if (!t || t === 'none') {
+        return 1;
+      }
+      const m = /^matrix\(([^)]+)\)$/.exec(t);
+      if (!m?.[1]) {
+        return 1;
+      }
+      const [a = 1, b = 0] = m[1].split(',').map((v) => Number.parseFloat(v.trim()));
+      return Math.hypot(a, b);
+    };
     const bar = document.querySelector('.scroll-progress');
-    const prog = bar ? Number.parseFloat(getComputedStyle(bar).getPropertyValue('--scroll-progress')) : Number.NaN;
+    const prog = readScaleX(bar);
     const zoomVals = Array.from(document.querySelectorAll('[data-zoom]')).map((node) => {
       const style = getComputedStyle(node);
       return {
-        scale: Number.parseFloat(style.getPropertyValue('--z-scale')),
-        opacity: Number.parseFloat(style.getPropertyValue('--z-opacity')),
+        scale: readScaleX(node),
+        opacity: Number.parseFloat(style.opacity),
       };
     });
     const wordOp = (() => {
       const first = document.querySelector('#manifesto .manifesto-word');
-      return first ? Number.parseFloat(getComputedStyle(first).getPropertyValue('--word-opacity')) : Number.NaN;
+      return first ? Number.parseFloat(getComputedStyle(first).opacity) : Number.NaN;
     })();
     return { prog, zoomVals, wordOp };
   });
@@ -312,6 +345,8 @@ test('scrolls smoothly with mouse wheel and updates scroll-driven vars cleanly',
     expect(Number.isFinite(z.opacity)).toBe(true);
     expect(z.scale).toBeGreaterThanOrEqual(0.9);
     expect(z.scale).toBeLessThanOrEqual(1.1);
+    expect(z.opacity).toBeGreaterThanOrEqual(0.15);
+    expect(z.opacity).toBeLessThanOrEqual(1);
   }
 
   expect(pageErrors).toEqual([]);

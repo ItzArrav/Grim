@@ -103,3 +103,31 @@ export const ARC_PORTAL_FRAGMENT = /* glsl */ `
     gl_FragColor = vec4(col, 1.0);
   }
 `;
+
+export const EQ_BAR_VERTEX = /* glsl */ `
+  varying vec2 vUv;
+  varying vec3 vColor;
+
+  void main() {
+    vUv = uv;
+    #ifdef USE_INSTANCING_COLOR
+      vColor = instanceColor;
+    #else
+      vColor = vec3(1.0);
+    #endif
+    vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * viewMatrix * worldPos;
+  }
+`;
+
+export const EQ_BAR_FRAGMENT = /* glsl */ `
+  varying vec2 vUv;
+  varying vec3 vColor;
+
+  void main() {
+    float edgeX = smoothstep(0.0, 0.22, vUv.x) * smoothstep(1.0, 0.78, vUv.x);
+    float edgeY = smoothstep(0.0, 0.08, vUv.y) * smoothstep(1.0, 0.86, vUv.y);
+    float alpha = edgeX * edgeY * 0.68;
+    gl_FragColor = vec4(vColor, alpha);
+  }
+`;

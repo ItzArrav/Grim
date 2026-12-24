@@ -8,7 +8,12 @@ import {
   type SceneMode,
   type SpringState,
 } from '../core/sceneMath.ts';
-import { ARC_PORTAL_FRAGMENT, ARC_PORTAL_VERTEX } from './acousticShaders.ts';
+import {
+  ARC_PORTAL_FRAGMENT,
+  ARC_PORTAL_VERTEX,
+  EQ_BAR_FRAGMENT,
+  EQ_BAR_VERTEX,
+} from './acousticShaders.ts';
 import {
   createManagedRenderer,
   createVisibilityLoop,
@@ -88,12 +93,14 @@ export class HeroAcousticStage {
   private pointerY = 0;
   private smoothPX = 0;
   private smoothPY = 0;
+  private containerRect = { left: 0, top: 0, width: 1440, height: 900 };
   private audioCtx: AudioContext | null = null;
   private micSource: MediaStreamAudioSourceNode | null = null;
   private analyser: AnalyserNode | null = null;
   private micStream: MediaStream | null = null;
   private micPending = false;
   private freqBins: Uint8Array<ArrayBuffer> | null = null;
+  private readonly onPointerEnterBound: () => void;
   private readonly onPointerMoveBound: (event: PointerEvent) => void;
   private readonly onPointerLeaveBound: () => void;
   private readonly onContextLostBound: (event: Event) => void;
@@ -121,11 +128,12 @@ export class HeroAcousticStage {
       }
     };
 
-    this.renderer = createManagedRenderer(canvas, { dpr: Math.min(quality.dpr, 1.5), antialias: true, alpha: false });
+    this.renderer = createManagedRenderer(canvas, { dpr: Math.min(quality.dpr, 1.5), antialias: false, alpha: false });
     if (!this.renderer) {
       if (fallbackEl) {
         fallbackEl.hidden = false;
       }
+      this.onPointerEnterBound = () => undefined;
       this.onPointerMoveBound = () => undefined;
       this.onPointerLeaveBound = () => undefined;
       return;
@@ -166,11 +174,12 @@ export class HeroAcousticStage {
     }
     const barGeo = new THREE.PlaneGeometry(0.014, 1.0);
     barGeo.translate(0, 0.5, 0);
-    const barMat = new THREE.MeshBasicMaterial({
-      color: 0xffffff,
+    const barMat = new THREE.ShaderMaterial({
+      vertexShader: EQ_BAR_VERTEX,
+      fragmentShader: EQ_BAR_FRAGMENT,
       transparent: true,
-      opacity: 0.62,
       depthWrite: false,
+      depthTest: false,
       blending: THREE.AdditiveBlending,
     });
     this.eqMesh = new THREE.InstancedMesh(barGeo, barMat, BAR_COUNT);
@@ -184,8 +193,19 @@ export class HeroAcousticStage {
     }
     this.scene.add(this.eqMesh);
 
-    this.onPointerMoveBound = (event: PointerEvent) => {
+    this.onPointerEnterBound = () => {
       const rect = this.container.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        this.containerRect = {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+        };
+      }
+    };
+    this.onPointerMoveBound = (event: PointerEvent) => {
+      const rect = this.containerRect;
       if (rect.width <= 0 || rect.height <= 0) {
         return;
       }
@@ -196,6 +216,7 @@ export class HeroAcousticStage {
       this.pointerX = 0;
       this.pointerY = 0;
     };
+    this.container.addEventListener('pointerenter', this.onPointerEnterBound, { passive: true });
     this.container.addEventListener('pointermove', this.onPointerMoveBound, { passive: true });
     this.container.addEventListener('pointerleave', this.onPointerLeaveBound, { passive: true });
 
@@ -319,6 +340,7 @@ export class HeroAcousticStage {
     this.stopMicrophone();
     this.loop?.stop();
     this.resizeObserver?.disconnect();
+    this.container.removeEventListener('pointerenter', this.onPointerEnterBound);
     this.container.removeEventListener('pointermove', this.onPointerMoveBound);
     this.container.removeEventListener('pointerleave', this.onPointerLeaveBound);
     if (this.renderer) {
@@ -452,6 +474,15 @@ export class HeroAcousticStage {
   private handleResize(): void {
     if (!this.renderer || !this.arcMesh) {
       return;
+    }
+    const rect = this.container.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      this.containerRect = {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+      };
     }
     const width = Math.max(240, this.container.clientWidth);
     const height = Math.max(260, this.container.clientHeight);

@@ -160,10 +160,16 @@ export function buildManifestoSection(): HTMLElement {
   const container = el('div', 'container');
 
   const p = el('p', 'manifesto-text');
+  const total = MANIFESTO_TOKENS.length;
   MANIFESTO_TOKENS.forEach((token, idx) => {
     const cls = token.accent ? 'manifesto-word manifesto-word-accent' : 'manifesto-word';
-    p.appendChild(el('span', cls, token.text));
-    if (idx < MANIFESTO_TOKENS.length - 1) {
+    const wordEl = el('span', cls, token.text);
+    const startPct = 10 + (idx / total) * 38;
+    const endPct = startPct + 14;
+    wordEl.style.setProperty('--word-start', `${startPct.toFixed(1)}%`);
+    wordEl.style.setProperty('--word-end', `${endPct.toFixed(1)}%`);
+    p.appendChild(wordEl);
+    if (idx < total - 1) {
       p.appendChild(document.createTextNode(' '));
     }
   });

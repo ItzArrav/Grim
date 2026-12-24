@@ -69,7 +69,8 @@ export function buildDashboardShowcase(): HTMLElement {
   img.alt = 'Grim native egui desktop dashboard in Ready state showing the Copilot key hint, language chips, stats, and recent dictations.';
   img.width = 1915;
   img.height = 1089;
-  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.loading = 'eager';
 
   frame.append(chrome, img);
 

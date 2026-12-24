@@ -54,8 +54,9 @@ export interface ScrollChoreographyHandle {
 }
 
 /**
- * Coordinates Lenis smooth scrolling, top scroll-progress hairline,
- * cached zero-thrash scroll-linked zoom-in/zoom-out transforms, and reveal staggers.
+ * Coordinates Lenis smooth scrolling and one-shot reveal staggers.
+ * Uses GPU compositor CSS Scroll-Driven Animations when supported, falling
+ * back to cached offsetParent JS transforms on older browsers.
  */
 export function initScrollChoreography(): ScrollChoreographyHandle {
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -83,13 +84,92 @@ export function initScrollChoreography(): ScrollChoreographyHandle {
   }
 
   const lenis = new Lenis({
-    lerp: 0.1,
+    lerp: 0.12,
     smoothWheel: true,
-    wheelMultiplier: 1.0,
+    wheelMultiplier: 1.05,
     touchMultiplier: 1.15,
     autoResize: true,
   });
 
+  const revealObserver =
+    typeof IntersectionObserver !== 'undefined'
+      ? new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              if (entry.isIntersecting) {
+                entry.target.classList.add('in-view');
+                revealObserver?.unobserve(entry.target);
+              }
+            }
+          },
+          { threshold: 0.06, rootMargin: '0px 0px -20px 0px' },
+        )
+      : null;
+
+  if (revealObserver) {
+    for (const node of revealNodes) {
+      revealObserver.observe(node);
+    }
+  } else {
+    for (const node of revealNodes) {
+      node.classList.add('in-view');
+    }
+  }
+
+  const onAnchorClick = (event: MouseEvent) => {
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+    const link = target.closest<HTMLAnchorElement>('a[href^="#"]');
+    if (!link || link.classList.contains('skip-link')) {
+      return;
+    }
+    const href = link.getAttribute('href');
+    if (!href || href.length < 2) {
+      return;
+    }
+    const dest = document.getElementById(href.slice(1));
+    if (!dest) {
+      return;
+    }
+    event.preventDefault();
+    lenis.scrollTo(dest, { offset: -72, duration: 1.05 });
+    history.pushState(null, '', href);
+  };
+  document.addEventListener('click', onAnchorClick);
+
+  const hasNativeScrollTimelines =
+    typeof CSS !== 'undefined' &&
+    typeof CSS.supports === 'function' &&
+    CSS.supports('animation-timeline: view()') &&
+    CSS.supports('animation-timeline: scroll()');
+
+  let rafId = 0;
+  let disposed = false;
+
+  if (hasNativeScrollTimelines) {
+    const tick = (time: number) => {
+      if (disposed) {
+        return;
+      }
+      lenis.raf(time);
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+
+    return {
+      dispose: () => {
+        disposed = true;
+        window.cancelAnimationFrame(rafId);
+        document.removeEventListener('click', onAnchorClick);
+        revealObserver?.disconnect();
+        lenis.destroy();
+      },
+    };
+  }
+
+  // Fallback for browsers without CSS Scroll-Driven Animations
   const zoomRecords: ZoomRecord[] = [];
   for (const node of zoomNodes) {
     const preset = parsePreset(node.dataset.zoom);
@@ -122,9 +202,7 @@ export function initScrollChoreography(): ScrollChoreographyHandle {
   let lastDocProgress = -1;
   let dirty = true;
   let lastY = Number.NaN;
-  let rafId = 0;
   let measureRafId = 0;
-  let disposed = false;
 
   const measureLayout = () => {
     if (disposed) {
@@ -203,49 +281,6 @@ export function initScrollChoreography(): ScrollChoreographyHandle {
     }
   };
 
-  const revealObserver =
-    typeof IntersectionObserver !== 'undefined'
-      ? new IntersectionObserver(
-          (entries) => {
-            for (const entry of entries) {
-              if (entry.isIntersecting) {
-                entry.target.classList.add('in-view');
-                revealObserver?.unobserve(entry.target);
-              }
-            }
-          },
-          { threshold: 0.06, rootMargin: '0px 0px -20px 0px' },
-        )
-      : null;
-
-  if (revealObserver) {
-    for (const node of revealNodes) {
-      revealObserver.observe(node);
-    }
-  } else {
-    for (const node of revealNodes) {
-      node.classList.add('in-view');
-    }
-  }
-
-  const nearObserver =
-    typeof IntersectionObserver !== 'undefined'
-      ? new IntersectionObserver(
-          (entries) => {
-            for (const entry of entries) {
-              entry.target.classList.toggle('zoom-near', entry.isIntersecting);
-            }
-          },
-          { rootMargin: '360px 0px', threshold: 0 },
-        )
-      : null;
-
-  if (nearObserver) {
-    for (const node of zoomNodes) {
-      nearObserver.observe(node);
-    }
-  }
-
   const bodyResizeObserver =
     typeof ResizeObserver !== 'undefined'
       ? new ResizeObserver(() => scheduleMeasure())
@@ -260,31 +295,8 @@ export function initScrollChoreography(): ScrollChoreographyHandle {
     dirty = true;
   };
 
-  const onAnchorClick = (event: MouseEvent) => {
-    const target = event.target;
-    if (!(target instanceof Element)) {
-      return;
-    }
-    const link = target.closest<HTMLAnchorElement>('a[href^="#"]');
-    if (!link || link.classList.contains('skip-link')) {
-      return;
-    }
-    const href = link.getAttribute('href');
-    if (!href || href.length < 2) {
-      return;
-    }
-    const dest = document.getElementById(href.slice(1));
-    if (!dest) {
-      return;
-    }
-    event.preventDefault();
-    lenis.scrollTo(dest, { offset: -72, duration: 1.05 });
-    history.pushState(null, '', href);
-  };
-
   window.addEventListener('scroll', onNativeScroll, { passive: true });
   window.addEventListener('resize', scheduleMeasure, { passive: true });
-  document.addEventListener('click', onAnchorClick);
 
   if (document.fonts?.ready) {
     void document.fonts.ready.then(() => scheduleMeasure());
@@ -321,7 +333,6 @@ export function initScrollChoreography(): ScrollChoreographyHandle {
       window.removeEventListener('resize', scheduleMeasure);
       document.removeEventListener('click', onAnchorClick);
       bodyResizeObserver?.disconnect();
-      nearObserver?.disconnect();
       revealObserver?.disconnect();
       lenis.destroy();
     },

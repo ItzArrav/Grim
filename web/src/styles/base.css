@@ -292,10 +292,6 @@ a {
   transform-origin: center center;
 }
 
-[data-zoom].zoom-near {
-  will-change: transform, opacity;
-}
-
 .reveal {
   opacity: 0;
   transform: translate3d(0, 10px, 0);
@@ -342,9 +338,92 @@ a {
   transform: translate(-50%, 0);
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: view()) {
+    @keyframes grimDocProgress {
+      from { transform: scaleX(0); }
+      to { transform: scaleX(1); }
+    }
+
+    @keyframes grimZoomSection {
+      0%   { transform: translate3d(0, 26px, 0) scale(0.95); opacity: 0.42; }
+      28%  { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
+      78%  { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
+      100% { transform: translate3d(0, -10px, 0) scale(0.975); opacity: 0.78; }
+    }
+
+    @keyframes grimZoomSpotlight {
+      0%   { transform: translate3d(0, 32px, 0) scale(0.925); opacity: 0.42; }
+      34%  { transform: translate3d(0, 0, 0) scale(1.012); opacity: 1; }
+      66%  { transform: translate3d(0, 0, 0) scale(1.012); opacity: 1; }
+      100% { transform: translate3d(0, -16px, 0) scale(0.955); opacity: 0.75; }
+    }
+
+    @keyframes grimZoomHeroCopy {
+      0%   { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
+      100% { transform: translate3d(0, -28px, 0) scale(0.94); opacity: 0.18; }
+    }
+
+    @keyframes grimZoomHeroStage {
+      0%   { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
+      100% { transform: translate3d(0, 24px, 0) scale(1.075); opacity: 0.55; }
+    }
+
+    @keyframes grimManifestoWord {
+      from { opacity: 0.22; }
+      to { opacity: 1; }
+    }
+
+    .scroll-progress {
+      animation: grimDocProgress linear both;
+      animation-timeline: scroll(root block);
+    }
+
+    [data-zoom="section"] {
+      animation: grimZoomSection linear both;
+      animation-timeline: view();
+      animation-range: entry 0% exit 100%;
+    }
+
+    [data-zoom="spotlight"] {
+      animation: grimZoomSpotlight linear both;
+      animation-timeline: view();
+      animation-range: entry 0% exit 100%;
+    }
+
+    [data-zoom="heroCopy"] {
+      animation: grimZoomHeroCopy linear both;
+      animation-timeline: view();
+      animation-range: exit 0% exit 95%;
+    }
+
+    [data-zoom="heroStage"] {
+      animation: grimZoomHeroStage linear both;
+      animation-timeline: view();
+      animation-range: exit 0% exit 100%;
+    }
+
+    .manifesto-text {
+      view-timeline: --manifesto-view block;
+    }
+
+    .manifesto-word {
+      animation: grimManifestoWord linear both;
+      animation-timeline: --manifesto-view;
+      animation-range: cover var(--word-start, 12%) cover var(--word-end, 26%);
+    }
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto !important;
+  }
+
+  [data-zoom],
+  .scroll-progress,
+  .manifesto-word {
+    animation: none !important;
   }
 
   [data-zoom],

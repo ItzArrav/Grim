@@ -311,26 +311,76 @@ export function buildHeroSection(): HeroHandle {
     }
   };
 
+  let lastGrimText = '';
+  let lastGrimTimer = '';
+  let lastGrimDone: boolean | null = null;
+  let lastGrimDecoding: boolean | null = null;
+  let lastGrimProgress = -1;
+  let lastTypeText = '';
+  let lastTypeTimer = '';
+  let lastTypeDone: boolean | null = null;
+  let lastTypeProgress = -1;
+
   const paintTypingRace = (elapsedMs: number) => {
     const frame = computeTypingRaceFrame(activeScenario, elapsedMs, playbackSpeed, reducedMotion);
-    grimTextEl.textContent = frame.grimText;
-    grimTextEl.classList.toggle('is-done', frame.grimDone);
-    grimTextEl.classList.toggle('is-decoding', frame.grimPhase === 'decoding');
-    grimTimer.textContent = frame.grimDone
+    if (frame.grimText !== lastGrimText) {
+      lastGrimText = frame.grimText;
+      grimTextEl.textContent = frame.grimText;
+    }
+    if (frame.grimDone !== lastGrimDone) {
+      lastGrimDone = frame.grimDone;
+      grimTextEl.classList.toggle('is-done', frame.grimDone);
+    }
+    const isDecoding = frame.grimPhase === 'decoding';
+    if (isDecoding !== lastGrimDecoding) {
+      lastGrimDecoding = isDecoding;
+      grimTextEl.classList.toggle('is-decoding', isDecoding);
+    }
+    const grimTimerText = frame.grimDone
       ? `DONE · ${frame.grimElapsedSec.toFixed(1)}s`
       : `${frame.grimElapsedSec.toFixed(1)}s`;
-    grimFill.style.transform = `scaleX(${frame.grimProgress.toFixed(4)})`;
+    if (grimTimerText !== lastGrimTimer) {
+      lastGrimTimer = grimTimerText;
+      grimTimer.textContent = grimTimerText;
+    }
+    if (Math.abs(frame.grimProgress - lastGrimProgress) > 0.001) {
+      lastGrimProgress = frame.grimProgress;
+      grimFill.style.transform = `scaleX(${frame.grimProgress.toFixed(4)})`;
+    }
 
-    typeValue.textContent = frame.typingText || ' ';
-    typeCaret.hidden = frame.typingDone;
-    typeTimer.textContent = `${frame.typingElapsedSec.toFixed(1)}s`;
-    typeFill.style.transform = `scaleX(${frame.typingProgress.toFixed(4)})`;
+    const nextTypeText = frame.typingText || ' ';
+    if (nextTypeText !== lastTypeText) {
+      lastTypeText = nextTypeText;
+      typeValue.textContent = nextTypeText;
+    }
+    if (frame.typingDone !== lastTypeDone) {
+      lastTypeDone = frame.typingDone;
+      typeCaret.hidden = frame.typingDone;
+    }
+    const typeTimerText = `${frame.typingElapsedSec.toFixed(1)}s`;
+    if (typeTimerText !== lastTypeTimer) {
+      lastTypeTimer = typeTimerText;
+      typeTimer.textContent = typeTimerText;
+    }
+    if (Math.abs(frame.typingProgress - lastTypeProgress) > 0.001) {
+      lastTypeProgress = frame.typingProgress;
+      typeFill.style.transform = `scaleX(${frame.typingProgress.toFixed(4)})`;
+    }
     return frame;
   };
 
   const startTypingRace = (scenario: TypingScenario) => {
     window.cancelAnimationFrame(raceRaf);
     activeScenario = scenario;
+    lastGrimText = '';
+    lastGrimTimer = '';
+    lastGrimDone = null;
+    lastGrimDecoding = null;
+    lastGrimProgress = -1;
+    lastTypeText = '';
+    lastTypeTimer = '';
+    lastTypeDone = null;
+    lastTypeProgress = -1;
     const isHindi = scenario.id === 'hinglish';
     grimTextEl.lang = isHindi ? 'hi' : 'en';
     typeValue.lang = isHindi ? 'hi' : 'en';
