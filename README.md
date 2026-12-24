@@ -7,9 +7,6 @@ Local-first (`whisper.cpp`, CPU + Vulkan GPU), no Electron/WebView, no heavy loc
   <img src="docs/screenshots/dashboard-ready.jpg" alt="Grim Dictation Dashboard (Ready)" width="49%" />
   <img src="docs/screenshots/dashboard-listening.jpg" alt="Grim Dictation Dashboard (Listening Live)" width="49%" />
 </p>
-<p align="center">
-  <img src="docs/screenshots/floating-pill.png" alt="Grim Floating Bottom Waveform Pill" width="220" />
-</p>
 
 ## Download & Install
 
