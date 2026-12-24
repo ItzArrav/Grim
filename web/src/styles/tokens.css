@@ -1,0 +1,50 @@
+/* Unified obsidian hairline design system inspired by anoma.ly/hex */
+:root {
+  /* Ground & architectural surfaces */
+  --ground: #070708;
+  --ground-elevated: #0C0C0F;
+  --surface: rgba(242, 242, 239, 0.024);
+  --surface-2: rgba(242, 242, 239, 0.045);
+  --surface-hover: rgba(242, 242, 239, 0.055);
+
+  /* Hairlines & control borders */
+  --hairline: rgba(242, 242, 239, 0.11);
+  --hairline-soft: rgba(242, 242, 239, 0.075);
+  --control-border: rgba(242, 242, 239, 0.24);
+  --control-border-hover: rgba(242, 242, 239, 0.45);
+
+  /* Typography ink (WCAG AA+ on #070708) */
+  --ink: #F2F2EF;
+  --ink-2: #A0A3AA;
+  --ink-3: #83868F;
+
+  /* Surgical semantic accents */
+  --emerald: #34D399;
+  --emerald-soft: rgba(52, 211, 153, 0.14);
+  --ice: #93C5FD;
+  --stone: #6E7078;
+  --rose-dot: #ED737D;
+  --orange-dot: #F97316;
+
+  /* Hero ambient aura palette mirrored from src/overlay.rs */
+  --aura-listen: #C28FF7;
+  --aura-meeting: #ED737D;
+  --aura-transcribe: #8CB8FA;
+
+  /* Radii */
+  --r-stack: 13px;
+  --r-ctl: 9px;
+  --r-pill: 999px;
+
+  /* Typography */
+  --font-sans: 'Inter', 'Noto Sans Devanagari', 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Layout */
+  --max-w: 1080px;
+  --gutter: clamp(20px, 4vw, 36px);
+
+  /* Motion */
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-hex: cubic-bezier(0.32, 0.72, 0, 1);
+}

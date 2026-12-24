@@ -9,3 +9,11 @@
 *.log
 
 /design/refs
+
+# Landing page build/test artifacts
+/web/node_modules
+/web/dist
+/web/coverage
+/web/playwright-report
+/web/test-results
+/web/artifacts
