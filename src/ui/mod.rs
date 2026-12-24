@@ -129,6 +129,8 @@ pub struct DashboardApp {
     pub(super) snip_expansion: String,
     pub(super) repl_wrong: String,
     pub(super) repl_right: String,
+    pub(super) style_app: String,
+    pub(super) style_rule: String,
 }
 
 /// Hands free pages back to the OS after the dashboard closes (the allocator keeps them otherwise).
@@ -298,6 +300,8 @@ impl DashboardApp {
             snip_expansion: String::new(),
             repl_wrong: String::new(),
             repl_right: String::new(),
+            style_app: String::new(),
+            style_rule: String::new(),
         }
     }
 

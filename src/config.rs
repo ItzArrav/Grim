@@ -166,6 +166,8 @@ pub struct AudioConfig {
     pub wav_dir: String,
     /// Play a subtle soft chime when dictation starts and stops.
     pub sound_cue: bool,
+    /// Boost quiet whispered audio (lowers silence gate and applies bounded gain normalization).
+    pub whisper_mode: bool,
 }
 
 impl Default for AudioConfig {
@@ -175,6 +177,7 @@ impl Default for AudioConfig {
             max_seconds: 120,
             wav_dir: String::new(),
             sound_cue: true,
+            whisper_mode: false,
         }
     }
 }
@@ -201,6 +204,10 @@ pub struct TextConfig {
     pub context_aware: bool,
     /// Optional cloud LLM pass for grammar polish, "rewrite ..." voice commands, and meeting summaries.
     pub ai_polish: bool,
+    /// Per-app writing styles: (app or profile name, tone/style instructions e.g. "casual, lowercase").
+    pub styles: Vec<(String, String)>,
+    /// Bias Whisper to transcribe Hindi/Hinglish in Latin script instead of Devanagari.
+    pub hinglish_latin: bool,
 }
 
 impl Default for TextConfig {
@@ -215,6 +222,8 @@ impl Default for TextConfig {
             voice_commands: true,
             context_aware: true,
             ai_polish: false,
+            styles: Vec::new(),
+            hinglish_latin: false,
         }
     }
 }
@@ -317,6 +326,9 @@ mod tests {
         assert!(!back.autostart);
         assert!(back.overlay);
         assert!(back.audio.sound_cue);
+        assert!(!back.audio.whisper_mode);
+        assert!(back.text.styles.is_empty());
+        assert!(!back.text.hinglish_latin);
     }
 
     #[test]

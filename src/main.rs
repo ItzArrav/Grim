@@ -369,20 +369,27 @@ struct Core {
 }
 
 fn combined_initial_prompt(text: &config::TextConfig) -> String {
+    let mut parts: Vec<String> = Vec::new();
     let base = text.initial_prompt.trim();
+    if !base.is_empty() {
+        parts.push(base.to_string());
+    }
+    if text.hinglish_latin {
+        parts.push(
+            "Transcribe Hindi words in Latin script (Roman script), e.g. 'mujhe kal office jana hai'."
+                .to_string(),
+        );
+    }
     let dict: Vec<&str> = text
         .dictionary
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    if dict.is_empty() {
-        base.to_string()
-    } else if base.is_empty() {
-        format!("Terms: {}.", dict.join(", "))
-    } else {
-        format!("{base} Terms: {}.", dict.join(", "))
+    if !dict.is_empty() {
+        parts.push(format!("Terms: {}.", dict.join(", ")));
     }
+    parts.join(" ")
 }
 
 fn worker_config(cfg: &Config, model_path: &Path) -> asr::WorkerConfig {
@@ -618,11 +625,15 @@ impl Core {
         let Some(act) = self.active.take() else {
             return;
         };
+        let min_rms = if self.cfg.audio.whisper_mode { 0.00018 } else { 0.0008 };
         let (_mono, rate) = act.recorder.stop();
         overlay::play_cue(false, self.cfg.audio.sound_cue);
-        let audio16k = audio::resample_to_16k(&_mono, rate);
+        let mut audio16k = audio::resample_to_16k(&_mono, rate);
         let tail_silent =
-            audio16k.len() < (audio::TARGET_RATE as usize / 3) || audio::rms(&audio16k) < 0.0008;
+            audio16k.len() < (audio::TARGET_RATE as usize / 3) || audio::rms(&audio16k) < min_rms;
+        if self.cfg.audio.whisper_mode && !tail_silent {
+            audio::boost_quiet_audio(&mut audio16k);
+        }
         let job_audio = if tail_silent { Vec::new() } else { audio16k };
         let tail_ms = (job_audio.len() as u64 * 1000) / audio::TARGET_RATE as u64;
         let seq = act.next_seq;
@@ -678,13 +689,17 @@ impl Core {
         else {
             return;
         };
-        let audio16k = audio::resample_to_16k(&mono, rate);
+        let mut audio16k = audio::resample_to_16k(&mono, rate);
         let save_wav = !self.cfg.audio.wav_dir.trim().is_empty();
         if save_wav {
             act.wav_chunks.push(audio16k.clone());
         }
-        if audio::rms(&audio16k) < 0.0008 {
+        let min_rms = if self.cfg.audio.whisper_mode { 0.00018 } else { 0.0008 };
+        if audio::rms(&audio16k) < min_rms {
             return;
+        }
+        if self.cfg.audio.whisper_mode {
+            audio::boost_quiet_audio(&mut audio16k);
         }
         let audio_ms = (audio16k.len() as u64 * 1000) / audio::TARGET_RATE as u64;
         let id = act.id;
@@ -744,9 +759,13 @@ impl Core {
             return;
         }
 
-        let audio16k = audio::resample_to_16k(&mono, rate);
+        let mut audio16k = audio::resample_to_16k(&mono, rate);
+        let min_rms = if self.cfg.audio.whisper_mode { 0.00018 } else { 0.0008 };
         let tail_silent = audio16k.len() < (audio::TARGET_RATE as usize / 3)
-            || audio::rms(&audio16k) < 0.0008;
+            || audio::rms(&audio16k) < min_rms;
+        if !tail_silent && self.cfg.audio.whisper_mode {
+            audio::boost_quiet_audio(&mut audio16k);
+        }
 
         if act.next_seq == 0 && tail_silent {
             let level = audio::rms(&audio16k);
@@ -958,6 +977,23 @@ impl Core {
                     );
                 }
                 let cleaned = postprocess::clean(&joined, &self.cfg.text);
+                if self.cfg.text.voice_commands {
+                    if let Some((url, engine_label)) = postprocess::parse_web_query(&cleaned) {
+                        match inject::open_url(&url) {
+                            Ok(()) => {
+                                println!("\u{bb} [{engine_label} search] {cleaned}");
+                                self.shared
+                                    .notice(NoticeKind::Success, format!("Opened {engine_label} search"));
+                            }
+                            Err(e) => {
+                                self.shared
+                                    .notice(NoticeKind::Error, format!("Couldn't open browser: {e:#}"));
+                            }
+                        }
+                        self.refresh_phase();
+                        return;
+                    }
+                }
                 let mut parsed = if self.cfg.text.voice_commands {
                     postprocess::parse_command(&cleaned)
                 } else {
@@ -967,23 +1003,78 @@ impl Core {
                     }
                 };
                 let profile = foreground::app_profile(&pend.app);
-                if self.cfg.text.ai_polish
-                    && !self.cfg.cloud.api_key.trim().is_empty()
-                    && !parsed.text.trim().is_empty()
-                {
-                    let (instruction, body) = if self.cfg.text.voice_commands {
-                        postprocess::parse_ai_instruction(&parsed.text)
-                    } else {
-                        (None, parsed.text.clone())
+                let style_rule = postprocess::find_style(&pend.app, profile, &self.cfg.text.styles);
+                let profile_label = match profile {
+                    foreground::AppProfile::Chat => "Chat / Messaging",
+                    foreground::AppProfile::Terminal => "Terminal / Shell",
+                    foreground::AppProfile::Code => "Code Editor / IDE",
+                    foreground::AppProfile::Browser => "Browser / Search",
+                    foreground::AppProfile::Document => "Document / Email",
+                };
+                let (instruction, body) = if self.cfg.text.voice_commands {
+                    postprocess::parse_ai_instruction(&parsed.text)
+                } else {
+                    (None, parsed.text.clone())
+                };
+                let ai_ready =
+                    self.cfg.text.ai_polish && !self.cfg.cloud.api_key.trim().is_empty();
+                let skip_self = foreground::foreground_is_self() && !self.shared.ui_text_focused();
+
+                if let (Some(inst), true) = (instruction.as_deref(), body.is_empty()) {
+                    // Selection Command Mode: grab highlighted text from active app, transform, paste back.
+                    if !ai_ready {
+                        self.shared.notice(
+                            NoticeKind::Info,
+                            "Enable AI text polish + API key in Settings to rewrite highlighted text",
+                        );
+                        self.refresh_phase();
+                        return;
+                    }
+                    if skip_self {
+                        self.shared.notice(
+                            NoticeKind::Info,
+                            "Focus another app and highlight text to transform it",
+                        );
+                        self.refresh_phase();
+                        return;
+                    }
+                    let Some(selected) = inject::try_copy_selection() else {
+                        self.shared.notice(
+                            NoticeKind::Info,
+                            "Highlight text first to run that voice command",
+                        );
+                        self.refresh_phase();
+                        return;
                     };
-                    let profile_label = match profile {
-                        foreground::AppProfile::Chat => "Chat / Messaging",
-                        foreground::AppProfile::Terminal => "Terminal / Shell",
-                        foreground::AppProfile::Code => "Code Editor / IDE",
-                        foreground::AppProfile::Browser => "Browser / Search",
-                        foreground::AppProfile::Document => "Document / Email",
-                    };
-                    match cloud::polish_text(&body, instruction, profile_label, &self.cfg.cloud) {
+                    match cloud::polish_text(
+                        &selected,
+                        Some(inst),
+                        profile_label,
+                        style_rule.as_deref(),
+                        &self.cfg.cloud,
+                    ) {
+                        Ok(polished) if !polished.trim().is_empty() => parsed.text = polished,
+                        Ok(_) => {
+                            self.refresh_phase();
+                            return;
+                        }
+                        Err(e) => {
+                            self.shared.notice(
+                                NoticeKind::Error,
+                                format!("Command transform failed: {e:#}"),
+                            );
+                            self.refresh_phase();
+                            return;
+                        }
+                    }
+                } else if ai_ready && !body.trim().is_empty() {
+                    match cloud::polish_text(
+                        &body,
+                        instruction.as_deref(),
+                        profile_label,
+                        style_rule.as_deref(),
+                        &self.cfg.cloud,
+                    ) {
                         Ok(polished) if !polished.trim().is_empty() => parsed.text = polished,
                         Ok(_) => {}
                         Err(e) => eprintln!("[grim] cloud ai_polish skipped: {e:#}"),
@@ -991,6 +1082,9 @@ impl Core {
                 }
                 if self.cfg.text.context_aware && !parsed.text.is_empty() {
                     parsed.text = postprocess::apply_context(&parsed.text, profile);
+                }
+                if let Some(ref rule) = style_rule {
+                    parsed.text = postprocess::apply_local_style(&parsed.text, rule);
                 }
                 if parsed.text.is_empty() && parsed.action == postprocess::CommandAction::None {
                     println!("\u{bb} (nothing recognized)");

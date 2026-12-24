@@ -922,9 +922,12 @@ fn format_spoken_lists(text: &str) -> String {
     out
 }
 
-/// Detects an explicit spoken AI rewrite prefix ("rewrite formally ...", "make this concise ...",
-/// "make this a bullet list ...", "summarize this ...") for opt-in Cloud AI mode.
-pub fn parse_ai_instruction(text: &str) -> (Option<&'static str>, String) {
+/// Detects spoken AI rewrite/selection instructions ("rewrite formally", "make this concise",
+/// "translate this to Spanish", "write a thank-you note...", etc.) for Command Mode & AI polish.
+///
+/// When `body` is empty and `Some(inst)` is returned, the caller should apply `inst` to any
+/// currently highlighted selection in the active window.
+pub fn parse_ai_instruction(text: &str) -> (Option<String>, String) {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return (None, String::new());
@@ -945,6 +948,7 @@ pub fn parse_ai_instruction(text: &str) -> (Option<&'static str>, String) {
         (&["make", "it", "casual"], "Rewrite in a friendly, casual tone"),
         (&["make", "this", "concise"], "Make this concise and direct"),
         (&["make", "it", "concise"], "Make this concise and direct"),
+        (&["make", "this", "shorter"], "Make this concise and direct"),
         (&["shorten", "this"], "Make this concise and direct"),
         (
             &["make", "this", "a", "bullet", "list"],
@@ -954,20 +958,241 @@ pub fn parse_ai_instruction(text: &str) -> (Option<&'static str>, String) {
             &["turn", "this", "into", "bullets"],
             "Format this as clean Markdown bullet points",
         ),
+        (
+            &["turn", "this", "into", "bullet", "points"],
+            "Format this as clean Markdown bullet points",
+        ),
         (&["summarize", "this"], "Summarize concisely while keeping key points"),
         (&["summarize", "that"], "Summarize concisely while keeping key points"),
+        (
+            &["fix", "grammar"],
+            "Fix grammar, spelling, and punctuation while keeping the author's meaning",
+        ),
+        (
+            &["fix", "this"],
+            "Fix grammar, spelling, and punctuation while keeping the author's meaning",
+        ),
+        (
+            &["polish", "this"],
+            "Polish grammar and flow while preserving the author's voice",
+        ),
+        (
+            &["clean", "this", "up"],
+            "Clean up grammar, flow, and clarity while preserving the meaning",
+        ),
+        (
+            &["expand", "this"],
+            "Expand this clearly with helpful detail while preserving intent",
+        ),
+        (
+            &["make", "this", "longer"],
+            "Expand this clearly with helpful detail while preserving intent",
+        ),
     ];
 
     for (pat, inst) in patterns {
-        if refs.len() > pat.len() && &refs[..pat.len()] == *pat {
+        if refs.len() >= pat.len() && &refs[..pat.len()] == *pat {
+            if refs.len() == pat.len() {
+                return (Some((*inst).to_string()), String::new());
+            }
             let cut = spans[pat.len()].0;
             let body = trimmed[cut..].trim_start_matches(|c: char| matches!(c, ',' | ':' | ';' | '.' | ' '));
-            if !body.trim().is_empty() {
-                return (Some(*inst), body.trim().to_string());
+            return (Some((*inst).to_string()), body.trim().to_string());
+        }
+    }
+
+    // Standalone translate commands over highlighted text: "translate [this]? [to|into] <Lang>"
+    for prefix in [
+        &["translate", "this", "to"][..],
+        &["translate", "this", "into"][..],
+        &["translate", "to"][..],
+        &["translate", "into"][..],
+    ] {
+        if refs.len() > prefix.len()
+            && refs.len() <= prefix.len() + 2
+            && &refs[..prefix.len()] == prefix
+        {
+            let (a, _) = spans[prefix.len()];
+            let lang = trimmed[a..].trim_end_matches(['.', '!', '?']).trim();
+            if !lang.is_empty() {
+                return (
+                    Some(format!("Translate cleanly into {lang} while preserving formatting")),
+                    String::new(),
+                );
             }
         }
     }
+
+    // Generative writing prompts: "Write a short thank-you note...", "Draft an email..."
+    let compose_prefixes: &[&[&str]] = &[
+        &["write", "a"],
+        &["write", "an"],
+        &["draft", "a"],
+        &["draft", "an"],
+        &["compose", "a"],
+        &["compose", "an"],
+        &["reply", "saying"],
+    ];
+    for pat in compose_prefixes {
+        if refs.len() > pat.len() + 1 && &refs[..pat.len()] == *pat {
+            return (
+                Some("Write the requested ready-to-paste text cleanly without preambles or quotes".into()),
+                trimmed.to_string(),
+            );
+        }
+    }
+
     (None, trimmed.to_string())
+}
+
+fn url_encode_query(q: &str) -> String {
+    let mut out = String::with_capacity(q.len() * 2);
+    for b in q.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Detects spoken web search commands ("search google for ...", "perplexity ...", "search for ...").
+/// Returns `(target_url, display_label)`.
+pub fn parse_web_query(text: &str) -> Option<(String, &'static str)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let spans = word_spans(trimmed);
+    let cores: Vec<String> = spans
+        .iter()
+        .map(|&(a, b)| split_word(&trimmed[a..b]).1.to_ascii_lowercase())
+        .collect();
+    let refs: Vec<&str> = cores.iter().map(|s| s.as_str()).collect();
+
+    let rules: &[(&[&str], &str, &'static str)] = &[
+        (
+            &["search", "perplexity", "for"],
+            "https://www.perplexity.ai/search?q=",
+            "Perplexity",
+        ),
+        (
+            &["ask", "perplexity"],
+            "https://www.perplexity.ai/search?q=",
+            "Perplexity",
+        ),
+        (
+            &["perplexity"],
+            "https://www.perplexity.ai/search?q=",
+            "Perplexity",
+        ),
+        (
+            &["search", "google", "for"],
+            "https://www.google.com/search?q=",
+            "Google",
+        ),
+        (&["google"], "https://www.google.com/search?q=", "Google"),
+        (&["search", "for"], "https://www.google.com/search?q=", "Google"),
+        (&["web", "search"], "https://www.google.com/search?q=", "Google"),
+    ];
+
+    for (pat, base, label) in rules {
+        if refs.len() > pat.len() && &refs[..pat.len()] == *pat {
+            let cut = spans[pat.len()].0;
+            let q = trimmed[cut..]
+                .trim_start_matches(|c: char| matches!(c, ',' | ':' | ' '))
+                .trim_end_matches(['.', '!', '?'])
+                .trim();
+            if q.chars().count() >= 2 {
+                return Some((format!("{base}{}", url_encode_query(q)), *label));
+            }
+        }
+    }
+    None
+}
+
+/// Finds a configured per-app or per-profile style rule (`app` match beats profile match).
+pub fn find_style(
+    app: &str,
+    profile: crate::foreground::AppProfile,
+    styles: &[(String, String)],
+) -> Option<String> {
+    if styles.is_empty() {
+        return None;
+    }
+    let app_l = app.trim().to_ascii_lowercase();
+    let prof_l = match profile {
+        crate::foreground::AppProfile::Chat => "chat",
+        crate::foreground::AppProfile::Terminal => "terminal",
+        crate::foreground::AppProfile::Code => "code",
+        crate::foreground::AppProfile::Browser => "browser",
+        crate::foreground::AppProfile::Document => "document",
+    };
+    for (target, rule) in styles {
+        let t = target.trim().to_ascii_lowercase();
+        let r = rule.trim();
+        if !t.is_empty() && !r.is_empty() && t == app_l {
+            return Some(r.to_string());
+        }
+    }
+    for (target, rule) in styles {
+        let t = target.trim().to_ascii_lowercase();
+        let r = rule.trim();
+        if !t.is_empty() && !r.is_empty() && t == prof_l {
+            return Some(r.to_string());
+        }
+    }
+    None
+}
+
+/// Applies deterministic local style rules ("lowercase", "uppercase", "no period", "casual",
+/// "bullets") when a per-app style rule matches.
+pub fn apply_local_style(text: &str, style: &str) -> String {
+    let mut out = text.trim().to_string();
+    if out.is_empty() {
+        return out;
+    }
+    let lower_rule = style.to_ascii_lowercase();
+    if lower_rule.contains("lowercase") {
+        // Keep URLs intact if the whole string is not just prose, otherwise lowercase words.
+        out = out
+            .split(' ')
+            .map(|w| {
+                let lw = w.to_ascii_lowercase();
+                if lw.starts_with("http://") || lw.starts_with("https://") {
+                    w.to_string()
+                } else {
+                    lw
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    } else if lower_rule.contains("uppercase") {
+        out = out.to_uppercase();
+    }
+    if lower_rule.contains("no period")
+        || lower_rule.contains("no punctuation")
+        || lower_rule.contains("casual")
+    {
+        if out.ends_with('.') && !out.ends_with("..") {
+            out.pop();
+        }
+    }
+    if lower_rule.contains("bullet") && !out.contains("\n- ") && out.contains(". ") {
+        let parts: Vec<String> = out
+            .split(". ")
+            .map(|s| s.trim().trim_end_matches('.'))
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("- {}", capitalize_first(s)))
+            .collect();
+        if parts.len() >= 2 {
+            out = parts.join("\n");
+        }
+    }
+    out
 }
 
 /// Expands spoken snippet triggers case-insensitively on word boundaries.
@@ -1655,15 +1880,48 @@ mod tests {
     #[test]
     fn parses_ai_rewrite_prefixes() {
         let (inst, body) = parse_ai_instruction("Rewrite formally: hey can we move the call to 3?");
-        assert_eq!(inst, Some("Rewrite formally and professionally"));
+        assert_eq!(inst.as_deref(), Some("Rewrite formally and professionally"));
         assert_eq!(body, "hey can we move the call to 3?");
 
         let (inst, body) = parse_ai_instruction("Make this a bullet list: milk eggs and bread");
-        assert_eq!(inst, Some("Format this as clean Markdown bullet points"));
+        assert_eq!(inst.as_deref(), Some("Format this as clean Markdown bullet points"));
         assert_eq!(body, "milk eggs and bread");
+
+        let (inst, body) = parse_ai_instruction("Make this concise.");
+        assert_eq!(inst.as_deref(), Some("Make this concise and direct"));
+        assert!(body.is_empty());
+
+        let (inst, body) = parse_ai_instruction("Translate to Hindi.");
+        assert_eq!(
+            inst.as_deref(),
+            Some("Translate cleanly into Hindi while preserving formatting")
+        );
+        assert!(body.is_empty());
 
         let (inst, body) = parse_ai_instruction("Regular dictation without prefix");
         assert_eq!(inst, None);
         assert_eq!(body, "Regular dictation without prefix");
+    }
+
+    #[test]
+    fn parses_web_queries_and_per_app_styles() {
+        let (url, label) = parse_web_query("Search Perplexity for rust vulkan shaders.").unwrap();
+        assert_eq!(label, "Perplexity");
+        assert_eq!(
+            url,
+            "https://www.perplexity.ai/search?q=rust+vulkan+shaders"
+        );
+
+        let (url, label) = parse_web_query("Google whisper v3 turbo").unwrap();
+        assert_eq!(label, "Google");
+        assert_eq!(url, "https://www.google.com/search?q=whisper+v3+turbo");
+
+        let styles = vec![
+            ("Chat".into(), "lowercase, casual".into()),
+            ("Discord".into(), "lowercase, no period".into()),
+        ];
+        let matched = find_style("Discord", crate::foreground::AppProfile::Chat, &styles).unwrap();
+        assert_eq!(matched, "lowercase, no period");
+        assert_eq!(apply_local_style("Hey Team.", &matched), "hey team");
     }
 }

@@ -108,18 +108,24 @@ pub fn polish_text(
     text: &str,
     instruction: Option<&str>,
     profile_name: &str,
+    style_hint: Option<&str>,
     cfg: &CloudConfig,
 ) -> Result<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
     }
+    let style_clause = style_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" Preferred writing style for this app: {s}."))
+        .unwrap_or_default();
     let system = match instruction {
         Some(inst) => format!(
-            "Transform the user's dictated text according to this instruction: {inst}. Context: active app category is {profile_name}. Preserve URLs and code identifiers verbatim. Return ONLY the final text with no quotes, markdown fences, or preamble."
+            "Transform the user's text according to this instruction: {inst}. Context: active app category is {profile_name}.{style_clause} Preserve URLs and code identifiers verbatim. Return ONLY the final text with no quotes, markdown fences, or preamble."
         ),
         None => format!(
-            "Clean up this speech-to-text transcript for an app in the {profile_name} category: fix obvious homophones, punctuation, capitalization, and broken clauses while preserving the speaker's exact wording, tone, language, URLs, and code identifiers. Do NOT answer questions or add commentary. Return ONLY the cleaned text."
+            "Clean up this speech-to-text transcript for an app in the {profile_name} category:{style_clause} Fix obvious homophones, punctuation, capitalization, and broken clauses while preserving the speaker's exact wording, language, URLs, and code identifiers. Do NOT answer questions or add commentary. Return ONLY the cleaned text."
         ),
     };
     let out = chat_completion(&system, trimmed, cfg, "15")?;

@@ -309,7 +309,10 @@ fn run_overlay(shared: Arc<Shared>, wake_rx: Receiver<()>) {
         let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.08);
         last_tick = now;
 
-        let enabled = lock(&shared.config).overlay;
+        let (enabled, whisper_mode) = {
+            let cfg = lock(&shared.config);
+            (cfg.overlay, cfg.audio.whisper_mode)
+        };
         let phase_mode = if !enabled {
             VisualMode::Hidden
         } else {
@@ -361,10 +364,11 @@ fn run_overlay(shared: Arc<Shared>, wake_rx: Receiver<()>) {
         };
 
         let raw_level = f32::from_bits(shared.level.load(Ordering::Relaxed));
+        let sens = if whisper_mode { 14.0 } else { 4.5 };
         let target_lvl = if active_mode == VisualMode::Transcribing {
             0.25
         } else {
-            (raw_level * 4.5).clamp(0.0, 1.0)
+            (raw_level * sens).clamp(0.0, 1.0)
         };
         let rate = if target_lvl > smoothed_level { 18.0 } else { 7.5 };
         smoothed_level += (target_lvl - smoothed_level) * (dt * rate).min(1.0);

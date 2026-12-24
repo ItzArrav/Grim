@@ -14,12 +14,14 @@ The binary is committed at [dist/grim.exe](dist/grim.exe), so the link always se
 - **Global hotkey (`WH_KEYBOARD_LL`) + UI fallback**: push-to-talk or toggle mode, Copilot key (`F23` / `Win+Shift+F23` / scan code `0x6E`) supported out of the box, live rebindable in Settings.
 - **Vulkan GPU acceleration + pause-based streaming chunks**: long dictations transcribe at pauses in the background (~8-14 s chunks) while you keep speaking, cutting post-release wait to ~1-2 s even with `large-v3-turbo-q5_0` + `beam_size = 5`.
 - **Voice commands & inline editing (100% local)**:
-  - **Immediate / delayed send**: say `"enter"`, `"send"`, `"send it"`, or `"send after 30 seconds"` / `"send in 2 minutes"` to deliver the text and press Enter immediately or after a countdown (with tray tooltip countdown and automatic focus protection).
+  - **Immediate / delayed send & web search**: say `"enter"`, `"send"`, `"send it"`, `"send after 30 seconds"`, or `"search google/perplexity for ..."` to deliver+enter, count down safely in the tray, or launch a browser search.
+  - **Command Mode on highlighted text (with Cloud AI polish)**: highlight text in any app and say `"make this concise"`, `"make it formal"`, `"fix grammar"`, `"turn this into bullets"`, `"summarize this"`, or `"translate to Spanish"`, or generate drafts via `"write a ..."`.
   - **Edit & selection commands**: `"undo that"`, `"delete that"`, `"scratch that"`, `"select all"`, `"copy that"`, `"cut that"`, `"paste that"`.
   - **Mid-sentence self-corrections & formatting**: `"scratch that"`, `"wait no"`, `"actually no"`, `"or rather"`, `"no wait"` replace the preceding slip cleanly; `"new line"` / `"new paragraph"` insert breaks; `"first ... second ... third ..."`, `"number one ... number two ..."`, and `"bullet ... bullet ..."` format into multi-line lists.
   - **Spoken links & loop deduplication**: converts `"github dot com"` / `"https colon slash slash ..."` into clean URLs and collapses Whisper repetition loops or doubled tail clauses.
 - **Cross-app context awareness**: detects the active window (`Chat`, `Terminal`, `Code`, `Browser`, `Document`) so shell commands and short chat messages don't get awkward trailing periods.
-- **Personal Dictionary, Snippets & Replacements**: custom terms/jargon bias Whisper's prompt, spoken triggers (`"my email"`) expand automatically, and wrong-word replacements (`whisper flow` -> `Wispr Flow`) run cleanly — all editable directly in Settings.
+- **Per-app writing styles, Personal Dictionary, Snippets & Replacements**: define tone rules per app/category (e.g. `Chat -> casual, lowercase` or custom Cloud AI tone prompts), bias custom words, expand spoken triggers, and replace misrecognitions right from Settings.
+- **Whisper mode (quiet speaking) & Romanized Hinglish**: enable **Whisper mode** in Settings to amplify soft late-night whispering cleanly, pick any Whisper ISO language code (`en`, `hi`, `es`, `fr`, `de`, `ja`, `zh`, `ar`, ...), or flip **Romanized Hinglish** on with one click.
 - **Meeting Notetaker (Mic + WASAPI system audio loopback)**: capture live meetings with microphone + system audio loopback straight to timestamped Markdown under `notes/meeting-YYYY-MM-DD-HHMM.md` from the tray or dashboard.
 - **Optional Cloud engine & AI text polish (off by default)**: any OpenAI-compatible transcription (`/audio/transcriptions`) or chat (`/chat/completions`, Groq by default) endpoint for spoken rewrites (`"rewrite formally..."`, `"make this a bullet list..."`) and automatic meeting summaries — zero extra local RAM.
 - **Windows startup**: toggle **Launch at Windows login** (`HKCU\...\Run\Grim`) to start silently in the background tray without opening a window.
@@ -114,12 +116,15 @@ device = ""                # substring of mic name; empty = system default (see 
 max_seconds = 120
 wav_dir = ""               # e.g. "clips" to dump every recording as 16 kHz WAV
 sound_cue = true           # subtle soft chime when dictation starts and stops
+whisper_mode = false       # boost quiet whispering audio and lower silence threshold
 
 [text]
 initial_prompt = ""        # leave empty for auto language (see Hindi notes)
 dictionary = []            # e.g. ["Wispr Flow", "AyuGram", "Vulkan"] (biased into prompt)
 snippets = []              # e.g. [["my email", "you@example.com"]]
 replacements = []          # e.g. [["whisper flow", "Wispr Flow"]]
+styles = []                # e.g. [["Chat", "casual, lowercase"], ["Gmail", "warm formal email"]]
+hinglish_latin = false     # true = write Hindi/Hinglish in Latin script instead of Devanagari
 remove_fillers = true      # drop "um", "uh", "hmm", "ah", ... (English + Hindi)
 fillers = []               # extra whole words to drop, e.g. ["basically", "matlab"]
 voice_commands = true      # "enter", "send after X", edit shortcuts, inline edits, spoken lists

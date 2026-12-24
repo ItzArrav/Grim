@@ -21,6 +21,9 @@ const AUTOSTART_SUB: &str = "Start Grim silently in the tray when you sign in to
 const OVERLAY_SUB: &str =
     "Show the compact bottom waveform pill and ambient glow while recording.";
 const SOUND_CUE_SUB: &str = "Play a subtle soft chime when dictation starts and stops.";
+const WHISPER_SUB: &str = "Boost low-volume whispering and lower the silence cutoff.";
+const HINGLISH_SUB: &str =
+    "Write Hindi/Hinglish in Latin script (e.g. 'kal office jana hai') instead of Devanagari.";
 const WAV_SUB: &str = "Save every recording to clips/ for regression tests.";
 const RESTORE_SUB: &str = "Puts your previous clipboard text back ~200 ms after pasting.";
 
@@ -65,6 +68,7 @@ struct Metrics {
     note2_h: f32,
     card1_h: f32,
     card2_h: f32,
+    hinglish_row_h: f32,
     card3_h: f32,
     card4_h: f32,
     left_total: f32,
@@ -75,6 +79,7 @@ struct Metrics {
     device_row_h: f32,
     overlay_row_h: f32,
     cue_row_h: f32,
+    whisper_row_h: f32,
     wav_row_h: f32,
     card_audio_h: f32,
     right_total: f32,
@@ -120,7 +125,13 @@ impl DashboardApp {
             + 53.0
             + 16.0;
         let card2_h = 18.0 + 36.0 + 14.0 + 24.0 + 34.0 + 21.0 + 53.0 + 16.0;
-        let card3_h = 18.0 + 36.0 + 14.0 + 34.0 + 12.0 + note2_h + 16.0;
+        let hinglish_row_h = 9.0
+            + 17.0
+            + 1.0
+            + para_height(p, il - 48.0, &[(HINGLISH_SUB, f_reg(11.5), INK_3)], 16.5, -0.02)
+            + 9.0;
+        let card3_h =
+            18.0 + 36.0 + 14.0 + 34.0 + 12.0 + 22.0 + 36.0 + 14.0 + hinglish_row_h + 12.0 + note2_h + 16.0;
         let card4_h = 18.0
             + 36.0
             + 14.0
@@ -131,6 +142,10 @@ impl DashboardApp {
             + 14.0
             + 24.0
             + (self.draft.text.replacements.len() as f32 * 36.0)
+            + 38.0
+            + 14.0
+            + 24.0
+            + (self.draft.text.styles.len() as f32 * 36.0)
             + 38.0
             + 16.0;
         let left_total = card1_h + 14.0 + card2_h + 14.0 + card3_h + 14.0 + card4_h;
@@ -179,6 +194,8 @@ impl DashboardApp {
             9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(OVERLAY_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
         let cue_row_h =
             9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(SOUND_CUE_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
+        let whisper_row_h =
+            9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(WHISPER_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
         let wav_row_h =
             9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(WAV_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
         let card_audio_h = 18.0
@@ -189,6 +206,8 @@ impl DashboardApp {
             + overlay_row_h
             + 21.0
             + cue_row_h
+            + 21.0
+            + whisper_row_h
             + 21.0
             + wav_row_h
             + 16.0;
@@ -203,6 +222,7 @@ impl DashboardApp {
             note2_h,
             card1_h,
             card2_h,
+            hinglish_row_h,
             card3_h,
             card4_h,
             left_total,
@@ -213,6 +233,7 @@ impl DashboardApp {
             device_row_h,
             overlay_row_h,
             cue_row_h,
+            whisper_row_h,
             wav_row_h,
             card_audio_h,
             right_total,
@@ -601,7 +622,8 @@ impl DashboardApp {
         let lang_sel = match lang.as_str() {
             "en" => 1,
             "hi" => 2,
-            _ => 0,
+            "auto" => 0,
+            _ => 99,
         };
         let (_, lang_click) = segmented(ui, Pos2::new(x, y), &["Auto-detect", "English", "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}"], lang_sel, "lang_seg");
         if let Some(i) = lang_click {
@@ -616,6 +638,51 @@ impl DashboardApp {
             }
         }
         y += 34.0 + 12.0;
+        Self::field_label(&p, x, y, "Custom ISO language code (es, fr, de, pt, ja, zh, ar, ta, bn, ur...)");
+        y += 22.0;
+        let code_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(96.0, 36.0));
+        if text_field(
+            ui,
+            code_rect,
+            &mut self.draft.model.language,
+            Id::unique("lang_iso"),
+            false,
+            "auto / es",
+        ) {
+            self.draft_dirty = true;
+        }
+        let mut px = code_rect.right() + 8.0;
+        for (code, label) in [("es", "ES"), ("fr", "FR"), ("de", "DE"), ("ja", "JA"), ("zh", "ZH"), ("ar", "AR")] {
+            let bw = button_width(&p, label, None).max(34.0);
+            if px + bw > x + il {
+                break;
+            }
+            let active_q = self.draft.model.language.eq_ignore_ascii_case(code);
+            let kind = if active_q { BtnKind::Primary } else { BtnKind::Secondary };
+            if button(ui, Rect::from_min_size(Pos2::new(px, y), Vec2::new(bw, 36.0)), label, None, kind, true, ("qlang", code)).clicked() {
+                self.draft.model.language = code.to_string();
+                self.draft_dirty = true;
+            }
+            px += bw + 6.0;
+        }
+        y += 36.0 + 14.0;
+        if draw_toggle_row(
+            ui,
+            &ctx,
+            &p,
+            x,
+            y,
+            il,
+            m.hinglish_row_h,
+            "opt_hinglish",
+            "Romanized Hinglish",
+            HINGLISH_SUB,
+            self.draft.text.hinglish_latin,
+        ) {
+            self.draft.text.hinglish_latin = !self.draft.text.hinglish_latin;
+            self.draft_dirty = true;
+        }
+        y += m.hinglish_row_h + 12.0;
         Self::draw_note(
             &p,
             Pos2::new(x, y),
@@ -678,7 +745,7 @@ impl DashboardApp {
         y = next_y + 14.0;
         Self::field_label(&p, x, y, "Replacements (wrong word -> fixed word)");
         y += 24.0;
-        let (_, repl_dirty) = draw_pair_editor(
+        let (next_y, repl_dirty) = draw_pair_editor(
             ui,
             &p,
             x,
@@ -691,7 +758,23 @@ impl DashboardApp {
             "Wispr Flow",
             "repl",
         );
-        if snip_dirty || repl_dirty {
+        y = next_y + 14.0;
+        Self::field_label(&p, x, y, "Writing styles per app (app or category -> tone)");
+        y += 24.0;
+        let (_, style_dirty) = draw_pair_editor(
+            ui,
+            &p,
+            x,
+            y,
+            il,
+            &mut self.draft.text.styles,
+            &mut self.style_app,
+            &mut self.style_rule,
+            "Chat / Discord",
+            "casual, lowercase",
+            "style",
+        );
+        if snip_dirty || repl_dirty || style_dirty {
             self.draft_dirty = true;
         }
 
@@ -1003,6 +1086,28 @@ impl DashboardApp {
             self.draft_dirty = true;
         }
         y += m.cue_row_h + 10.0;
+        p.line_segment(
+            [Pos2::new(rxi, y + 0.5), Pos2::new(rxi + ir, y + 0.5)],
+            Stroke::new(1.0, LINE_SOFT),
+        );
+        y += 11.0;
+        if draw_toggle_row(
+            ui,
+            &ctx,
+            &p,
+            rxi,
+            y,
+            ir,
+            m.whisper_row_h,
+            "opt_whisper_mode",
+            "Whisper mode (quiet voice)",
+            WHISPER_SUB,
+            self.draft.audio.whisper_mode,
+        ) {
+            self.draft.audio.whisper_mode = !self.draft.audio.whisper_mode;
+            self.draft_dirty = true;
+        }
+        y += m.whisper_row_h + 10.0;
         p.line_segment(
             [Pos2::new(rxi, y + 0.5), Pos2::new(rxi + ir, y + 0.5)],
             Stroke::new(1.0, LINE_SOFT),

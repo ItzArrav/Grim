@@ -7,8 +7,10 @@
 
 use anyhow::{bail, Context, Result};
 use std::mem::size_of;
+use std::os::windows::process::CommandExt;
 use std::thread;
 use std::time::Duration;
+use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
@@ -170,6 +172,52 @@ pub fn send_cut() -> Result<()> {
 
 pub fn send_paste_shortcut() -> Result<()> {
     send_ctrl_shortcut(VK_V)
+}
+
+/// Copies the active window's highlighted text via Ctrl+C without disturbing the clipboard
+/// when nothing is selected, and restores previous clipboard text afterward.
+pub fn try_copy_selection() -> Option<String> {
+    let prev = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok());
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
+    if send_copy().is_err() {
+        return None;
+    }
+    let mut changed = false;
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(12));
+        if unsafe { GetClipboardSequenceNumber() } != seq_before {
+            changed = true;
+            break;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let selected = arboard::Clipboard::new()
+        .ok()
+        .and_then(|mut c| c.get_text().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(old) = prev {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(old);
+        }
+    }
+    selected
+}
+
+/// Opens an `http://` or `https://` URL in the user's default browser.
+pub fn open_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        bail!("refusing to open non-http URL");
+    }
+    std::process::Command::new("explorer.exe")
+        .arg(trimmed)
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .context("launching browser for URL")?;
+    Ok(())
 }
 
 /// Sends a single Enter (`VK_RETURN`) keystroke to the foreground window.

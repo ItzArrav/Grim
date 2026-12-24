@@ -467,6 +467,24 @@ pub fn mix_mono_16k(mic: &[f32], loopback: &[f32]) -> Vec<f32> {
     out
 }
 
+/// Applies bounded automatic gain with soft peak limiting for quiet whispering clips.
+pub fn boost_quiet_audio(samples: &mut [f32]) {
+    let cur = rms(samples);
+    if cur <= 0.00015 || cur >= 0.06 {
+        return;
+    }
+    let gain = (0.075 / cur).clamp(1.0, 10.0);
+    for s in samples.iter_mut() {
+        let v = *s * gain;
+        let mag = v.abs();
+        *s = if mag <= 0.85 {
+            v
+        } else {
+            v.signum() * (0.85 + 0.13 * ((mag - 0.85) / (0.15 + mag - 0.85)))
+        };
+    }
+}
+
 /// Cheap box-filter + linear interpolation resampler to 16 kHz mono.
 /// Good enough for speech; swap for `rubato` if you ever want studio quality.
 pub fn resample_to_16k(input: &[f32], from: u32) -> Vec<f32> {
@@ -607,5 +625,15 @@ mod tests {
         assert_eq!(mixed[1], -1.0);
         assert!((mixed[2] - 0.3).abs() < 1e-5);
         assert!((mixed[3] - 0.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn boosts_quiet_whisper_without_clipping() {
+        let mut quiet = vec![0.004f32, -0.004f32, 0.008f32, -0.008f32];
+        let before = rms(&quiet);
+        boost_quiet_audio(&mut quiet);
+        let after = rms(&quiet);
+        assert!(after > before * 5.0);
+        assert!(quiet.iter().all(|s| s.abs() < 0.99));
     }
 }
