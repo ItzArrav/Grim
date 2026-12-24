@@ -45,6 +45,7 @@ pub struct Recording {
     level: Arc<AtomicU32>,
     total_captured: Arc<AtomicUsize>,
     loopback: Option<LoopbackCapture>,
+    stream_prev: Mutex<Vec<f32>>,
 }
 
 impl Recording {
@@ -53,15 +54,14 @@ impl Recording {
     }
 
     /// Drains completed 10 ms-aligned frames once at least `min_ms` of mono audio has arrived,
-    /// returning 16 kHz mono f32 samples while retaining vector capacity in the capture buffer.
+    /// keeping a Lanczos-3 lookback/lookahead overlap across chunks for click-free 16 kHz audio.
     pub fn drain_incremental_16k(&self, min_ms: usize) -> Option<Vec<f32>> {
         if self.loopback.is_some() {
             return None;
         }
         let mut guard = self.samples.lock().unwrap_or_else(|e| e.into_inner());
-        let chunk = drain_aligned_raw(&mut guard, self.rate, min_ms)?;
-        drop(guard);
-        Some(resample_to_16k(&chunk, self.rate))
+        let mut prev = self.stream_prev.lock().unwrap_or_else(|e| e.into_inner());
+        drain_incremental_window_16k(&mut guard, &mut prev, self.rate, min_ms)
     }
 
     /// Drains a completed speech chunk when a natural pause (or `max_secs` cap) is reached.
@@ -110,6 +110,7 @@ impl Recording {
             rate,
             level,
             loopback,
+            stream_prev,
             ..
         } = self;
         drop(stream);
@@ -117,8 +118,9 @@ impl Recording {
         let mut guard = samples.lock().unwrap_or_else(|e| e.into_inner());
         let data = std::mem::take(&mut *guard);
         drop(guard);
+        let prev = std::mem::take(&mut *stream_prev.lock().unwrap_or_else(|e| e.into_inner()));
 
-        let mic_16k = resample_to_16k(&data, rate);
+        let mic_16k = resample_tail_with_prev(&prev, &data, rate);
         let lb_opt = loopback.map(|lb| {
             let (lb_raw, lb_rate) = lb.take_remaining();
             resample_to_16k(&lb_raw, lb_rate)
@@ -527,6 +529,7 @@ fn start_inner(
             level,
             total_captured,
             loopback,
+            stream_prev: Mutex::new(Vec::new()),
         },
         loopback_active,
     ))
@@ -634,19 +637,79 @@ pub fn trim_silence_16k(samples: &[f32], min_rms: f32) -> Vec<f32> {
     samples[from..to].to_vec()
 }
 
-/// Drains complete 10 ms capture frames from `samples` once at least `min_ms` is buffered,
-/// preserving `samples`'s heap allocation and leaving fractional samples aligned for the next tick.
-fn drain_aligned_raw(samples: &mut Vec<f32>, rate: u32, min_ms: usize) -> Option<Vec<f32>> {
+const LANCZOS_LOBES: f64 = 3.0;
+
+fn lanczos_margin(rate: u32) -> usize {
+    if rate == TARGET_RATE || rate == 0 {
+        return 0;
+    }
+    let filter_scale = (rate as f64 / TARGET_RATE as f64).max(1.0);
+    (LANCZOS_LOBES * filter_scale).ceil() as usize + 1
+}
+
+/// Drains complete 10 ms capture frames from `samples` once `min_ms` + lookahead margin
+/// is buffered, preserving capacity and `Lanczos-3` continuity across consecutive calls.
+fn drain_aligned_raw(
+    samples: &mut Vec<f32>,
+    rate: u32,
+    min_ms: usize,
+    reserve_tail: usize,
+) -> Option<Vec<f32>> {
     let min_samples = ((rate as usize) * min_ms.max(10)) / 1000;
-    if samples.len() < min_samples.max(1) {
+    if samples.len() < min_samples.max(1) + reserve_tail {
         return None;
     }
     let step = (rate as usize / 100).max(1);
-    let take_len = (samples.len() / step) * step;
+    let avail = samples.len() - reserve_tail;
+    let take_len = (avail / step) * step;
     if take_len == 0 {
         return None;
     }
     Some(samples.drain(..take_len).collect())
+}
+
+fn drain_incremental_window_16k(
+    samples: &mut Vec<f32>,
+    prev: &mut Vec<f32>,
+    rate: u32,
+    min_ms: usize,
+) -> Option<Vec<f32>> {
+    if rate == TARGET_RATE {
+        return drain_aligned_raw(samples, rate, min_ms, 0);
+    }
+    let margin = lanczos_margin(rate);
+    let chunk = drain_aligned_raw(samples, rate, min_ms, margin)?;
+    let lookahead_len = margin.min(samples.len());
+    let mut window = Vec::with_capacity(prev.len() + chunk.len() + lookahead_len);
+    window.extend_from_slice(prev);
+    window.extend_from_slice(&chunk);
+    window.extend_from_slice(&samples[..lookahead_len]);
+
+    let ratio = rate as f64 / TARGET_RATE as f64;
+    let out_len = ((chunk.len() as f64) / ratio).floor() as usize;
+    let out = resample_window_to_16k(&window, rate, prev.len(), out_len);
+
+    // Update lookback history to the last `margin` raw samples processed so far.
+    let history_src_len = prev.len() + chunk.len();
+    let keep = margin.min(history_src_len);
+    let new_prev = window[history_src_len - keep..history_src_len].to_vec();
+    *prev = new_prev;
+    Some(out)
+}
+
+fn resample_tail_with_prev(prev: &[f32], data: &[f32], rate: u32) -> Vec<f32> {
+    if rate == TARGET_RATE {
+        return data.to_vec();
+    }
+    if data.is_empty() {
+        return Vec::new();
+    }
+    let mut window = Vec::with_capacity(prev.len() + data.len());
+    window.extend_from_slice(prev);
+    window.extend_from_slice(data);
+    let ratio = rate as f64 / TARGET_RATE as f64;
+    let out_len = ((data.len() as f64) / ratio).floor() as usize;
+    resample_window_to_16k(&window, rate, prev.len(), out_len)
 }
 
 fn sinc(x: f64) -> f64 {
@@ -658,30 +721,31 @@ fn sinc(x: f64) -> f64 {
     }
 }
 
-/// Normalized Lanczos-3 windowed-sinc resampler to 16 kHz mono.
-/// Preserves consonant clarity (3–7.5 kHz) far better than a box average with minimal CPU cost.
-pub fn resample_to_16k(input: &[f32], from: u32) -> Vec<f32> {
-    if from == TARGET_RATE || input.is_empty() {
-        return input.to_vec();
+fn resample_window_to_16k(
+    window: &[f32],
+    from: u32,
+    start_in_window: usize,
+    out_len: usize,
+) -> Vec<f32> {
+    if window.is_empty() || out_len == 0 {
+        return Vec::new();
     }
-    const LOBES: f64 = 3.0;
     let ratio = from as f64 / TARGET_RATE as f64;
-    let out_len = ((input.len() as f64) / ratio).floor() as usize;
-    let mut out = Vec::with_capacity(out_len);
     let filter_scale = ratio.max(1.0);
-    let radius = LOBES * filter_scale;
+    let radius = LANCZOS_LOBES * filter_scale;
+    let mut out = Vec::with_capacity(out_len);
 
     for i in 0..out_len {
-        let pos = i as f64 * ratio;
+        let pos = start_in_window as f64 + (i as f64 * ratio);
         let lo = (pos - radius).ceil().max(0.0) as isize;
-        let hi = (pos + radius).floor().min((input.len() - 1) as f64) as isize;
+        let hi = (pos + radius).floor().min((window.len() - 1) as f64) as isize;
         let mut acc = 0.0f64;
         let mut wsum = 0.0f64;
         for j in lo..=hi {
             let d = (j as f64 - pos) / filter_scale;
-            if d.abs() < LOBES {
-                let w = sinc(d) * sinc(d / LOBES);
-                acc += input[j as usize] as f64 * w;
+            if d.abs() < LANCZOS_LOBES {
+                let w = sinc(d) * sinc(d / LANCZOS_LOBES);
+                acc += window[j as usize] as f64 * w;
                 wsum += w;
             }
         }
@@ -692,6 +756,17 @@ pub fn resample_to_16k(input: &[f32], from: u32) -> Vec<f32> {
         });
     }
     out
+}
+
+/// Normalized Lanczos-3 windowed-sinc resampler to 16 kHz mono.
+/// Preserves consonant clarity (3–7.5 kHz) far better than a box average with minimal CPU cost.
+pub fn resample_to_16k(input: &[f32], from: u32) -> Vec<f32> {
+    if from == TARGET_RATE || input.is_empty() {
+        return input.to_vec();
+    }
+    let ratio = from as f64 / TARGET_RATE as f64;
+    let out_len = ((input.len() as f64) / ratio).floor() as usize;
+    resample_window_to_16k(input, from, 0, out_len)
 }
 
 /// Lists available input device names (first one is usually the system default).
@@ -961,13 +1036,13 @@ mod tests {
         let mut buf = Vec::with_capacity(4096);
         buf.resize(1500, 0.25);
         // 80 ms at 48 kHz = 3840 samples -> below threshold returns None.
-        assert!(drain_aligned_raw(&mut buf, 48_000, 80).is_none());
+        assert!(drain_aligned_raw(&mut buf, 48_000, 80, 0).is_none());
         assert_eq!(buf.len(), 1500);
 
         // 4000 samples at 48 kHz = eight 10 ms (480-sample) steps = 3840 drained, 160 remainder.
         buf.resize(4000, 0.5);
         let cap_before = buf.capacity();
-        let drained = drain_aligned_raw(&mut buf, 48_000, 80).unwrap();
+        let drained = drain_aligned_raw(&mut buf, 48_000, 80, 0).unwrap();
         assert_eq!(drained.len(), 3840);
         assert_eq!(buf.len(), 160);
         assert!(buf.capacity() >= cap_before);
@@ -975,10 +1050,37 @@ mod tests {
 
         // 44.1 kHz 10 ms step = 441 raw -> 160 16 kHz samples cleanly.
         let mut buf44 = vec![0.1; 4000];
-        let drained44 = drain_aligned_raw(&mut buf44, 44_100, 80).unwrap();
+        let drained44 = drain_aligned_raw(&mut buf44, 44_100, 80, 0).unwrap();
         assert_eq!(drained44.len(), 441 * 9);
         assert_eq!(buf44.len(), 4000 - 441 * 9);
         assert_eq!(resample_to_16k(&drained44, 44_100).len(), 160 * 9);
+    }
+
+    #[test]
+    fn incremental_lanczos3_matches_continuous_resampling_without_seam() {
+        let full: Vec<f32> = (0..14_400)
+            .map(|i| (2.0 * std::f32::consts::PI * 2200.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let expected = resample_to_16k(&full, 48_000);
+
+        let mut raw_stream = Vec::new();
+        let mut prev = Vec::new();
+        let mut got = Vec::new();
+        for piece in full.chunks(1920) {
+            raw_stream.extend_from_slice(piece);
+            if let Some(chunk16k) = drain_incremental_window_16k(&mut raw_stream, &mut prev, 48_000, 80) {
+                got.extend_from_slice(&chunk16k);
+            }
+        }
+        got.extend_from_slice(&resample_tail_with_prev(&prev, &raw_stream, 48_000));
+
+        assert_eq!(got.len(), expected.len());
+        let max_diff = got
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-5, "chunked vs continuous differed by {max_diff}");
     }
 
     #[test]

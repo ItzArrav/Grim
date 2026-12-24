@@ -168,6 +168,10 @@ fn model_hints(display: &str) -> (String, String) {
         ("English only — live streaming + punctuation".into(), "~1.1 GB".into())
     } else if d.contains("parakeet") {
         ("English Conformer ASR".into(), "~1.1 GB".into())
+    } else if d.contains("qwen3-asr") {
+        ("30 languages (English + Hindi + Indian accents)".into(), "~1.2 GB".into())
+    } else if d.contains("cohere-transcribe") {
+        ("14 languages — high accuracy offline".into(), "~0.9 GB".into())
     } else if d.contains("tiny") {
         ("Fastest - weak Hindi".into(), "~188 MB".into())
     } else if d.contains("base") {

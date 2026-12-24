@@ -36,6 +36,22 @@ const CATALOG: &[CatalogModel] = &[
         blurb: "English only - writes while you talk (1.6% WER, GPU recommended)",
     },
     CatalogModel {
+        file: "Qwen3-ASR-0.6B-Q8_0.gguf",
+        display: "Qwen3-ASR-0.6B",
+        size_bytes: 850_423_456,
+        sha256: None,
+        ram: "~1.2 GB",
+        blurb: "30 languages (English + Hindi + Indian accents) offline on GPU",
+    },
+    CatalogModel {
+        file: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+        display: "cohere-transcribe-2.0-nano",
+        size_bytes: 527_797_280,
+        sha256: None,
+        ram: "~0.9 GB",
+        blurb: "14 languages, high accuracy (1.59% WER), fast GPU offline",
+    },
+    CatalogModel {
         file: "ggml-tiny-q5_1.bin",
         display: "tiny-q5_1",
         size_bytes: 32_152_673,
@@ -96,17 +112,31 @@ const CATALOG: &[CatalogModel] = &[
 pub const LANGS: &str = "99 languages";
 
 fn lang_for(file: &str) -> &'static str {
-    if file.to_ascii_lowercase().starts_with("parakeet-") {
+    let lower = file.to_ascii_lowercase();
+    if lower.starts_with("parakeet-unified-en") {
         "English"
+    } else if lower.starts_with("qwen3-asr") {
+        "30 languages"
+    } else if lower.starts_with("cohere-transcribe") {
+        "14 languages"
     } else {
         LANGS
     }
 }
 
 fn hf_url(file: &str) -> String {
-    if file.to_ascii_lowercase().starts_with("parakeet-unified-en-") {
+    let lower = file.to_ascii_lowercase();
+    if lower.starts_with("parakeet-unified-en-") {
         format!(
             "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/main/{file}"
+        )
+    } else if lower.starts_with("qwen3-asr-0.6b-") {
+        format!(
+            "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/{file}"
+        )
+    } else if lower.starts_with("cohere-transcribe-2.0-nano-") {
+        format!(
+            "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/main/{file}"
         )
     } else {
         format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{file}")
