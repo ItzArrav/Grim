@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
 
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
@@ -200,9 +201,14 @@ pub fn spawn_worker(
     thread::Builder::new()
         .name("asr-worker".into())
         .spawn(move || {
+            #[cfg(windows)]
             // SAFETY: GetCurrentThread pseudo-handle is always valid for the calling thread.
             unsafe {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let _ = libc::nice(10);
             }
 
             let mut cfg = initial;

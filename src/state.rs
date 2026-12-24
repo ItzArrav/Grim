@@ -284,6 +284,8 @@ pub struct Shared {
     pub tray_tip: Mutex<String>,
     /// 0 = idle, 1 = listening (mic on), 2 = transcribing. Drives the tray icon badge.
     pub tray_status: AtomicU32,
+    /// Wake channel for non-Windows tray thread updates.
+    pub tray_wake: Mutex<Option<Sender<()>>>,
     /// Wake channel for the layered bottom pill overlay thread.
     pub overlay_tx: Mutex<Option<Sender<()>>>,
 }
@@ -315,6 +317,7 @@ impl Shared {
             tray_tid: AtomicU32::new(0),
             tray_tip: Mutex::new(String::new()),
             tray_status: AtomicU32::new(0),
+            tray_wake: Mutex::new(None),
             overlay_tx: Mutex::new(None),
         })
     }
@@ -397,17 +400,24 @@ impl Shared {
     pub fn set_tray_status(&self, tip: &str, status: u32) {
         *lock(&self.tray_tip) = tip.to_string();
         self.tray_status.store(status, Ordering::Release);
-        let tid = self.tray_tid.load(Ordering::Acquire);
-        if tid != 0 {
-            // SAFETY: PostThreadMessageW only posts to the tray thread's message queue.
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
-                    tid,
-                    crate::tray::WM_GRIM_UPDATE,
-                    0,
-                    0,
-                );
+        #[cfg(windows)]
+        {
+            let tid = self.tray_tid.load(Ordering::Acquire);
+            if tid != 0 {
+                // SAFETY: PostThreadMessageW only posts to the tray thread's message queue.
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                        tid,
+                        crate::tray::WM_GRIM_UPDATE,
+                        0,
+                        0,
+                    );
+                }
             }
+        }
+        #[cfg(not(windows))]
+        if let Some(tx) = lock(&self.tray_wake).as_ref() {
+            let _ = tx.try_send(());
         }
     }
 }

@@ -90,8 +90,6 @@ pub struct Download {
     pub cancel: Arc<AtomicBool>,
 }
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 impl DashboardApp {
     fn models_dir(&self) -> PathBuf {
         match self.shared.config_path.parent() {
@@ -149,16 +147,19 @@ impl DashboardApp {
         std::thread::Builder::new()
             .name("model-download".into())
             .spawn(move || {
-                use std::os::windows::process::CommandExt;
-                let child = std::process::Command::new("curl")
-                    .args(["--location", "--fail", "--silent", "--show-error", "-o"])
+                let mut cmd = std::process::Command::new("curl");
+                cmd.args(["--location", "--fail", "--silent", "--show-error", "-o"])
                     .arg(&part)
                     .arg(&url)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::piped())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn();
+                    .stderr(std::process::Stdio::piped());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                let child = cmd.spawn();
 
                 let mut child = match child {
                     Ok(c) => c,

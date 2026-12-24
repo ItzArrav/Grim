@@ -1,23 +1,31 @@
-//! Global hotkey capture using a low-level keyboard hook (WH_KEYBOARD_LL).
-//!
-//! The hook runs on its own thread with a message pump. It only swallows the
-//! trigger key itself, never the modifiers, so Win/Shift keep working for the
-//! rest of the shell and the OS modifier state can never get stuck.
+//! Global hotkey capture:
+//! - Windows: low-level keyboard hook (`WH_KEYBOARD_LL`), swallowing only the trigger key.
+//! - Linux: non-exclusive `/dev/input/event*` evdev monitor (works on X11/Mint XFCE and
+//!   Wayland/Ubuntu/Fedora alike).
 
-use anyhow::{bail, Result};
+use anyhow::Result;
+#[cfg(windows)]
+use anyhow::bail;
 use crossbeam_channel::Sender;
+#[cfg(windows)]
 use std::cell::Cell;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
+#[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION,
     KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
@@ -275,21 +283,129 @@ fn active_trigger() -> Option<Trigger> {
     unpack(ACTIVE_TRIGGER.load(Ordering::Acquire))
 }
 
+#[cfg(not(windows))]
+use anyhow::bail;
+
+#[cfg(windows)]
 thread_local! {
     /// True while the trigger key is held down and owned (swallowed) by us.
     static MAIN_DOWN: Cell<bool> = const { Cell::new(false) };
     static SEEN_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
+/// Maps Windows virtual-key codes used in `Trigger` to Linux evdev keycodes (`<linux/input-event-codes.h>`).
+pub fn vk_to_linux_code(vk: u32) -> Option<u16> {
+    let code = match vk {
+        0x09 => 15,  // Tab
+        0x0D => 28,  // Enter
+        0x13 => 119, // Pause
+        0x14 => 58,  // CapsLock
+        0x1B => 1,   // Esc
+        0x20 => 57,  // Space
+        0x21 => 104, // PageUp
+        0x22 => 109, // PageDown
+        0x23 => 107, // End
+        0x24 => 102, // Home
+        0x2D => 110, // Insert
+        0x2E => 111, // Delete
+        0x30 => 11,  // 0
+        0x31..=0x39 => (vk - 0x31 + 2) as u16,
+        0x41 => 30,  // A
+        0x42 => 48,  // B
+        0x43 => 46,  // C
+        0x44 => 32,  // D
+        0x45 => 18,  // E
+        0x46 => 33,  // F
+        0x47 => 34,  // G
+        0x48 => 35,  // H
+        0x49 => 23,  // I
+        0x4A => 36,  // J
+        0x4B => 37,  // K
+        0x4C => 38,  // L
+        0x4D => 50,  // M
+        0x4E => 49,  // N
+        0x4F => 24,  // O
+        0x50 => 25,  // P
+        0x51 => 16,  // Q
+        0x52 => 19,  // R
+        0x53 => 31,  // S
+        0x54 => 20,  // T
+        0x55 => 22,  // U
+        0x56 => 47,  // V
+        0x57 => 17,  // W
+        0x58 => 45,  // X
+        0x59 => 21,  // Y
+        0x5A => 44,  // Z
+        0x5B => 125, // LMeta
+        0x5C => 126, // RMeta
+        0x70..=0x79 => (vk - 0x70 + 59) as u16,  // F1..F10
+        0x7A => 87,                              // F11
+        0x7B => 88,                              // F12
+        0x7C..=0x87 => (vk - 0x7C + 183) as u16, // F13..F24 (F23 = 193)
+        0x91 => 70,                              // ScrollLock
+        0xA0 => 42,                              // LShift
+        0xA1 => 54,                              // RShift
+        0xA2 => 29,                              // LCtrl
+        0xA3 => 97,                              // RCtrl
+        0xA4 => 56,                              // LAlt
+        0xA5 => 100,                             // RAlt
+        _ => return None,
+    };
+    Some(code)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_code_to_vk(code: u16) -> Option<u32> {
+    for vk in 0x08u32..=0xB0 {
+        if vk_to_linux_code(vk) == Some(code) {
+            return Some(vk);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
 pub fn is_vk_down(vk: u32) -> bool {
     // SAFETY: GetAsyncKeyState has no preconditions.
     unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
 
+#[cfg(target_os = "linux")]
+static LINUX_MOD_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(target_os = "linux")]
+static LINUX_MAIN_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(windows))]
+pub fn is_vk_down(vk: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(t) = active_trigger() {
+            if vk == t.main_vk {
+                return LINUX_MAIN_HELD.load(Ordering::Acquire);
+            }
+        }
+        let m = LINUX_MOD_MASK.load(Ordering::Acquire);
+        return match vk {
+            VK_LSHIFT | VK_RSHIFT => m & MOD_SHIFT != 0,
+            VK_LCONTROL | VK_RCONTROL => m & MOD_CTRL != 0,
+            VK_LMENU | VK_RMENU => m & MOD_ALT != 0,
+            VK_LWIN | VK_RWIN => m & MOD_WIN != 0,
+            _ => false,
+        };
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = vk;
+        false
+    }
+}
+
+#[cfg(windows)]
 fn is_down(vk: u32) -> bool {
     is_vk_down(vk)
 }
 
+#[cfg(windows)]
 fn current_mods(trigger: &Trigger) -> u32 {
     let mut m = 0;
     // A trigger key that is itself a modifier (right_ctrl, right_alt) never counts as a modifier.
@@ -307,6 +423,8 @@ fn current_mods(trigger: &Trigger) -> u32 {
     }
     m
 }
+
+#[cfg(windows)]
 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
@@ -362,7 +480,8 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
-/// Installs the global hook on a dedicated thread and starts emitting events.
+/// Installs the global hotkey listener on a dedicated thread and starts emitting events.
+#[cfg(windows)]
 pub fn spawn(trigger: Trigger, tx: Sender<HotkeyEvent>) -> Result<()> {
     set_trigger(trigger);
     EVENTS
@@ -399,6 +518,262 @@ pub fn spawn(trigger: Trigger, tx: Sender<HotkeyEvent>) -> Result<()> {
     ready_rx
         .recv()
         .map_err(|_| anyhow::anyhow!("hotkey thread died before installing the hook"))?
+}
+
+#[cfg(target_os = "linux")]
+mod linux_evdev {
+    use super::*;
+    use std::ffi::CString;
+    use std::mem::size_of;
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LinuxInputEvent {
+        time: libc::timeval,
+        type_: u16,
+        code: u16,
+        value: i32,
+    }
+
+    const EV_KEY: u16 = 0x01;
+    const KEY_BITMASK_BYTES: usize = 96; // covers keycodes 0..767
+
+    fn has_bit(bits: &[u8; KEY_BITMASK_BYTES], code: usize) -> bool {
+        let idx = code / 8;
+        idx < bits.len() && (bits[idx] & (1u8 << (code % 8))) != 0
+    }
+
+    fn open_keyboards() -> (Vec<libc::c_int>, bool) {
+        let mut fds = Vec::new();
+        let mut saw_eacces = false;
+        let Ok(rd) = std::fs::read_dir("/dev/input") else {
+            return (fds, false);
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("event") {
+                continue;
+            }
+            let Ok(cpath) = CString::new(entry.path().as_os_str().as_bytes()) else {
+                continue;
+            };
+            let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+            if fd < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES) {
+                    saw_eacces = true;
+                }
+                continue;
+            }
+            // EVIOCGBIT(EV_KEY, 96) = _IOC(_IOC_READ=2, 'E'=0x45, 0x20 + EV_KEY=0x21, 96)
+            let req: libc::c_ulong =
+                ((2u32 << 30) | ((KEY_BITMASK_BYTES as u32) << 16) | (0x45u32 << 8) | 0x21u32)
+                    as libc::c_ulong;
+            let mut bits = [0u8; KEY_BITMASK_BYTES];
+            let rc = unsafe { libc::ioctl(fd, req as _, bits.as_mut_ptr()) };
+            if rc >= 0 && (has_bit(&bits, 30) || has_bit(&bits, 57) || has_bit(&bits, 193)) {
+                fds.push(fd);
+            } else {
+                unsafe { libc::close(fd) };
+            }
+        }
+        (fds, saw_eacces)
+    }
+
+    pub fn run(trigger: Trigger, tx: Sender<HotkeyEvent>, sniff: bool) -> Result<()> {
+        set_trigger(trigger);
+        if !sniff {
+            let _ = EVENTS.set(tx.clone());
+        }
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<()>>(1);
+        let handle = thread::Builder::new().name("hotkey-evdev".into()).spawn(move || {
+            let (mut fds, eacces) = open_keyboards();
+            if fds.is_empty() {
+                if eacces {
+                    eprintln!(
+                        "[grim] global hotkey needs read access to /dev/input/event*: run `sudo usermod -aG input $USER` and log out/in (tray/UI dictation still works)"
+                    );
+                } else {
+                    eprintln!("[grim] no keyboard evdev devices found under /dev/input/event*");
+                }
+            }
+            let _ = ready_tx.send(Ok(()));
+
+            let mut mod_bits = [0u16; 8];
+            let mut last_gen = TRIGGER_GEN.load(Ordering::Acquire);
+            let mut main_held = false;
+            let mut last_rescan = Instant::now();
+
+            loop {
+                if fds.is_empty() || last_rescan.elapsed() > Duration::from_secs(5) {
+                    if fds.is_empty() {
+                        thread::sleep(Duration::from_millis(800));
+                        let (new_fds, _) = open_keyboards();
+                        fds = new_fds;
+                        last_rescan = Instant::now();
+                        continue;
+                    }
+                    last_rescan = Instant::now();
+                }
+
+                let mut pollfds: Vec<libc::pollfd> = fds
+                    .iter()
+                    .map(|&fd| libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    })
+                    .collect();
+                let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, 500) };
+                if rc <= 0 {
+                    continue;
+                }
+
+                let gen = TRIGGER_GEN.load(Ordering::Acquire);
+                if gen != last_gen {
+                    last_gen = gen;
+                    if main_held {
+                        main_held = false;
+                        LINUX_MAIN_HELD.store(false, Ordering::Release);
+                        let _ = tx.send(HotkeyEvent::Released);
+                    }
+                }
+
+                let mut need_reopen = false;
+                for pfd in &pollfds {
+                    if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        need_reopen = true;
+                        continue;
+                    }
+                    if (pfd.revents & libc::POLLIN) == 0 {
+                        continue;
+                    }
+                    let mut ev = unsafe { std::mem::zeroed::<LinuxInputEvent>() };
+                    loop {
+                        let n = unsafe {
+                            libc::read(
+                                pfd.fd,
+                                (&mut ev as *mut LinuxInputEvent).cast(),
+                                size_of::<LinuxInputEvent>(),
+                            )
+                        };
+                        if n != size_of::<LinuxInputEvent>() as isize {
+                            break;
+                        }
+                        if ev.type_ != EV_KEY || (ev.value != 0 && ev.value != 1) {
+                            continue;
+                        }
+                        let down = ev.value == 1;
+                        // Track Shift / Ctrl / Alt / Meta state.
+                        let slot = match ev.code {
+                            42 => Some(0),  // LShift
+                            54 => Some(1),  // RShift
+                            29 => Some(2),  // LCtrl
+                            97 => Some(3),  // RCtrl
+                            56 => Some(4),  // LAlt
+                            100 => Some(5), // RAlt
+                            125 => Some(6), // LMeta
+                            126 => Some(7), // RMeta
+                            _ => None,
+                        };
+                        if let Some(idx) = slot {
+                            mod_bits[idx] = if down { 1 } else { 0 };
+                        }
+                        let mut mods_all = 0u32;
+                        if mod_bits[0] != 0 || mod_bits[1] != 0 {
+                            mods_all |= MOD_SHIFT;
+                        }
+                        if mod_bits[2] != 0 || mod_bits[3] != 0 {
+                            mods_all |= MOD_CTRL;
+                        }
+                        if mod_bits[4] != 0 || mod_bits[5] != 0 {
+                            mods_all |= MOD_ALT;
+                        }
+                        if mod_bits[6] != 0 || mod_bits[7] != 0 {
+                            mods_all |= MOD_WIN;
+                        }
+                        LINUX_MOD_MASK.store(mods_all, Ordering::Release);
+
+                        if sniff {
+                            let dir = if down { "down" } else { "up  " };
+                            let vk_str = linux_code_to_vk(ev.code)
+                                .map(key_name)
+                                .unwrap_or_else(|| format!("code={}", ev.code));
+                            println!(
+                                "{dir}  {:>10}  evdev={}  mods=[{}]",
+                                vk_str,
+                                ev.code,
+                                mods_string(mods_all)
+                            );
+                            continue;
+                        }
+
+                        let Some(tr) = active_trigger() else {
+                            continue;
+                        };
+                        let Some(target_code) = vk_to_linux_code(tr.main_vk) else {
+                            continue;
+                        };
+                        if ev.code == target_code {
+                            let mut mods_eff = 0u32;
+                            if mod_bits[0] != 0
+                                || (mod_bits[1] != 0 && tr.main_vk != VK_RSHIFT)
+                            {
+                                mods_eff |= MOD_SHIFT;
+                            }
+                            if mod_bits[2] != 0
+                                || (mod_bits[3] != 0 && tr.main_vk != VK_RCONTROL)
+                            {
+                                mods_eff |= MOD_CTRL;
+                            }
+                            if mod_bits[4] != 0
+                                || (mod_bits[5] != 0 && tr.main_vk != VK_RMENU)
+                            {
+                                mods_eff |= MOD_ALT;
+                            }
+                            if mod_bits[6] != 0 || mod_bits[7] != 0 {
+                                mods_eff |= MOD_WIN;
+                            }
+
+                            if down && !main_held {
+                                if tr.ignore_mods || tr.matches_mods(mods_eff) {
+                                    main_held = true;
+                                    LINUX_MAIN_HELD.store(true, Ordering::Release);
+                                    let _ = tx.send(HotkeyEvent::Pressed);
+                                }
+                            } else if !down && main_held {
+                                main_held = false;
+                                LINUX_MAIN_HELD.store(false, Ordering::Release);
+                                let _ = tx.send(HotkeyEvent::Released);
+                            }
+                        }
+                    }
+                }
+                if need_reopen {
+                    for fd in fds.drain(..) {
+                        unsafe { libc::close(fd) };
+                    }
+                    let (new_fds, _) = open_keyboards();
+                    fds = new_fds;
+                }
+            }
+        })?;
+        let _ = handle;
+        ready_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("evdev hotkey thread died before starting"))?
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn spawn(trigger: Trigger, tx: Sender<HotkeyEvent>) -> Result<()> {
+    linux_evdev::run(trigger, tx, false)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn spawn(_trigger: Trigger, _tx: Sender<HotkeyEvent>) -> Result<()> {
+    bail!("global hotkeys are only supported on Windows and Linux")
 }
 
 // --------------------------- key sniffer (diagnostics) ---------------------------
@@ -461,6 +836,7 @@ fn mods_string(mods: u32) -> String {
     parts.join("+")
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn sniffer_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
@@ -515,6 +891,7 @@ unsafe extern "system" fn sniffer_hook(code: i32, wparam: WPARAM, lparam: LPARAM
 /// Diagnostic mode (`grim --sniff-keys`): prints every key the low-level hook sees, without
 /// swallowing anything, and marks the key that matches the configured trigger.
 /// Press the Copilot key once while this runs to see exactly what it sends on your laptop.
+#[cfg(windows)]
 pub fn spawn_sniffer(trigger: Option<Trigger>) -> Result<thread::JoinHandle<()>> {
     let _ = SNIFF_TRIGGER.set(trigger);
     let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<()>>(1);
@@ -544,6 +921,27 @@ pub fn spawn_sniffer(trigger: Option<Trigger>) -> Result<thread::JoinHandle<()>>
         .recv()
         .map_err(|_| anyhow::anyhow!("sniffer thread died before installing the hook"))??;
     Ok(handle)
+}
+
+#[cfg(not(windows))]
+pub fn spawn_sniffer(trigger: Option<Trigger>) -> Result<thread::JoinHandle<()>> {
+    #[cfg(target_os = "linux")]
+    {
+        let dummy = trigger.unwrap_or_else(|| Trigger::parse("copilot").unwrap());
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        linux_evdev::run(dummy, tx, true)?;
+        return thread::Builder::new()
+            .name("sniffer-wait".into())
+            .spawn(|| loop {
+                thread::sleep(std::time::Duration::from_secs(60));
+            })
+            .map_err(Into::into);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = trigger;
+        bail!("--sniff-keys is only supported on Windows and Linux")
+    }
 }
 
 #[cfg(test)]
@@ -588,5 +986,15 @@ mod tests {
         let after = TRIGGER_GEN.load(Ordering::Acquire);
         assert!(after > before);
         assert_eq!(active_trigger().unwrap().main_vk, VK_F23);
+    }
+
+    #[test]
+    fn linux_evdev_keymap_covers_presets_and_alnum() {
+        assert_eq!(vk_to_linux_code(VK_F23), Some(193));
+        assert_eq!(vk_to_linux_code(VK_RCONTROL), Some(97));
+        assert_eq!(vk_to_linux_code(VK_CAPITAL), Some(58));
+        assert_eq!(vk_to_linux_code(VK_SPACE), Some(57));
+        assert_eq!(vk_to_linux_code(b'A' as u32), Some(30));
+        assert_eq!(vk_to_linux_code(b'Z' as u32), Some(44));
     }
 }

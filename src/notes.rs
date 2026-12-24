@@ -22,7 +22,23 @@ fn local_timestamp_parts() -> (u16, u16, u16, u16, u16) {
         unsafe { GetLocalTime(&mut st) };
         (st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as libc::time_t)
+            .unwrap_or(0);
+        let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+        unsafe { libc::localtime_r(&now, &mut tm) };
+        (
+            (tm.tm_year + 1900) as u16,
+            (tm.tm_mon + 1) as u16,
+            tm.tm_mday as u16,
+            tm.tm_hour as u16,
+            tm.tm_min as u16,
+        )
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         (2026, 1, 1, 0, 0)
     }

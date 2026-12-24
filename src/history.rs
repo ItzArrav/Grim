@@ -203,7 +203,14 @@ fn seconds_since_local_midnight(_now_ms: u64) -> u64 {
             + st.wMilliseconds as u64;
         tod_ms / 1000
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        let secs = (_now_ms / 1000) as libc::time_t;
+        let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+        unsafe { libc::localtime_r(&secs, &mut tm) };
+        (tm.tm_hour as u64) * 3600 + (tm.tm_min as u64) * 60 + (tm.tm_sec as u64)
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         (_now_ms % DAY_MS) / 1000
     }

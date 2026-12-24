@@ -377,12 +377,56 @@ fn start_loopback(
     max_seconds: u32,
     level: Arc<AtomicU32>,
 ) -> Result<LoopbackCapture> {
-    let out_dev = host
-        .default_output_device()
-        .ok_or_else(|| anyhow!("no default output device for loopback"))?;
-    let supported = out_dev
-        .default_output_config()
-        .context("reading default output config")?;
+    #[cfg(windows)]
+    let (out_dev, supported) = {
+        let dev = host
+            .default_output_device()
+            .ok_or_else(|| anyhow!("no default output device for loopback"))?;
+        let cfg = dev
+            .default_output_config()
+            .context("reading default output config")?;
+        (dev, cfg)
+    };
+    #[cfg(target_os = "linux")]
+    let (out_dev, supported) = {
+        // PipeWire/PulseAudio expose output monitor streams as capture inputs named "...monitor".
+        let sink_hint = std::process::Command::new("pactl")
+            .arg("get-default-sink")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| format!("{}.monitor", String::from_utf8_lossy(&o.stdout).trim().to_ascii_lowercase()));
+        let mut fallback: Option<cpal::Device> = None;
+        let mut exact: Option<cpal::Device> = None;
+        if let Ok(devs) = host.input_devices() {
+            for dev in devs {
+                if let Ok(name) = dev.name() {
+                    let lower = name.to_ascii_lowercase();
+                    if let Some(ref hint) = sink_hint {
+                        if lower == *hint || lower.contains(hint.as_str()) {
+                            exact = Some(dev);
+                            break;
+                        }
+                    }
+                    if lower.contains("monitor") && fallback.is_none() {
+                        fallback = Some(dev);
+                    }
+                }
+            }
+        }
+        let dev = exact
+            .or(fallback)
+            .ok_or_else(|| anyhow!("no PipeWire/Pulse monitor device found for loopback"))?;
+        let cfg = dev
+            .default_input_config()
+            .context("reading loopback monitor config")?;
+        (dev, cfg)
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let (out_dev, supported): (cpal::Device, cpal::SupportedStreamConfig) = {
+        let _ = (host, max_seconds, level);
+        bail!("system loopback is only supported on Windows and Linux");
+    };
     let rate = supported.sample_rate().0;
     let max_mono = rate.max(1) as usize * max_seconds.max(1) as usize;
     let samples = Arc::new(Mutex::new(Vec::with_capacity(rate.max(1) as usize * 8)));

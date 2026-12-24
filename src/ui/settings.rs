@@ -17,7 +17,7 @@ const UNLOAD_SUB: &str =
     "Free the model after 10 minutes without dictation. First press is then ~0.2 s slower.";
 const AI_POLISH_SUB: &str =
     "Optional cloud chat pass for grammar, rewrite commands, and meeting summaries (off by default).";
-const AUTOSTART_SUB: &str = "Start Grim silently in the tray when you sign in to Windows.";
+const AUTOSTART_SUB: &str = "Start Grim silently in the tray when you sign in.";
 const OVERLAY_SUB: &str =
     "Show the compact bottom waveform pill and ambient glow while recording.";
 const SOUND_CUE_SUB: &str = "Play a subtle soft chime when dictation starts and stops.";

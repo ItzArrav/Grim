@@ -4,12 +4,20 @@
 
 use anyhow::{bail, Context, Result};
 use std::io::Write;
-use std::os::windows::process::CommandExt;
 use std::path::Path;
 
 use crate::config::CloudConfig;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+fn hide_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
 
 /// Uploads `audio_16k` and returns `(text, language)` (language may be empty).
 pub fn transcribe(audio_16k: &[f32], cfg: &CloudConfig, language: &str) -> Result<(String, String)> {
@@ -57,11 +65,11 @@ fn request(path: &Path, cfg: &CloudConfig, language: &str) -> Result<(String, St
         cmd.arg("-F").arg(format!("language={lang}"));
     }
 
-    let mut child = cmd
-        .stdin(std::process::Stdio::piped())
+    cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
+        .stderr(std::process::Stdio::piped());
+    hide_window(&mut cmd);
+    let mut child = cmd
         .spawn()
         .context("starting curl (is it on PATH?)")?;
 
@@ -217,11 +225,11 @@ fn post_json(url: &str, body_path: &Path, api_key: &str, timeout_secs: &str) -> 
     .arg(format!("@{}", body_path.display()))
     .arg(url);
 
-    let mut child = cmd
-        .stdin(std::process::Stdio::piped())
+    cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
+        .stderr(std::process::Stdio::piped());
+    hide_window(&mut cmd);
+    let mut child = cmd
         .spawn()
         .context("starting curl (is it on PATH?)")?;
 

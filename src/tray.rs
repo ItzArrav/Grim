@@ -100,34 +100,55 @@ pub fn spawn(shared: Arc<Shared>) -> Result<()> {
                 }
             };
 
-            // Let other threads post tooltip updates to this thread's message queue.
-            let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-            shared.tray_tid.store(tid, Ordering::Release);
-            let _ = ready_tx.send(Ok(()));
+            #[cfg(windows)]
+            {
+                // Let other threads post tooltip updates to this thread's message queue.
+                let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+                shared.tray_tid.store(tid, Ordering::Release);
+                let _ = ready_tx.send(Ok(()));
 
-            // tray-icon creates a hidden window on this thread; it needs a message pump for
-            // clicks, menu commands and its timers.
-            unsafe {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    DispatchMessageW, GetMessageW, TranslateMessage, MSG,
-                };
-                let mut msg: MSG = std::mem::zeroed();
-                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                    if msg.message == WM_GRIM_UPDATE {
-                        let tip = lock(&shared.tray_tip).clone();
-                        let _ = tray.set_tooltip(Some(tip.as_str()));
-                        let status =
-                            (shared.tray_status.load(Ordering::Acquire) as usize).min(BADGES.len() - 1);
-                        if let Ok(ic) = Icon::from_rgba(icon::brand_rgba_dot(32, BADGES[status]), 32, 32) {
-                            let _ = tray.set_icon(Some(ic));
+                // tray-icon creates a hidden window on this thread; it needs a message pump for
+                // clicks, menu commands and its timers.
+                unsafe {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+                    };
+                    let mut msg: MSG = std::mem::zeroed();
+                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                        if msg.message == WM_GRIM_UPDATE {
+                            let tip = lock(&shared.tray_tip).clone();
+                            let _ = tray.set_tooltip(Some(tip.as_str()));
+                            let status =
+                                (shared.tray_status.load(Ordering::Acquire) as usize).min(BADGES.len() - 1);
+                            if let Ok(ic) = Icon::from_rgba(icon::brand_rgba_dot(32, BADGES[status]), 32, 32) {
+                                let _ = tray.set_icon(Some(ic));
+                            }
+                            continue;
                         }
-                        continue;
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
                     }
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
                 }
+                shared.tray_tid.store(0, Ordering::Release);
             }
-            shared.tray_tid.store(0, Ordering::Release);
+            #[cfg(not(windows))]
+            {
+                let (wake_tx, wake_rx) = bounded::<()>(8);
+                *lock(&shared.tray_wake) = Some(wake_tx);
+                let _ = ready_tx.send(Ok(()));
+
+                while wake_rx.recv().is_ok() {
+                    while wake_rx.try_recv().is_ok() {}
+                    let tip = lock(&shared.tray_tip).clone();
+                    let _ = tray.set_tooltip(Some(tip.as_str()));
+                    let status =
+                        (shared.tray_status.load(Ordering::Acquire) as usize).min(BADGES.len() - 1);
+                    if let Ok(ic) = Icon::from_rgba(icon::brand_rgba_dot(32, BADGES[status]), 32, 32) {
+                        let _ = tray.set_icon(Some(ic));
+                    }
+                }
+                *lock(&shared.tray_wake) = None;
+            }
             drop(tray);
         })?;
 

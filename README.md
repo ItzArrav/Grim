@@ -1,13 +1,27 @@
-# Grim — low-memory GPU dictation for Windows
+# Grim — low-memory GPU dictation for Windows & Linux
 
-Hold a key, talk (English, Hindi, or Hinglish), release, and polished text lands cleanly in whatever app has focus.
+Hold a key, talk (English, Hindi, Hinglish, or 90+ Whisper languages), release, and polished text lands cleanly in whatever app has focus.
 Local-first (`whisper.cpp`, CPU + Vulkan GPU), no Electron/WebView, no heavy local LLM, no telemetry. Built to idle around ~12 MB RAM in the tray while beating cloud dictation tools on responsiveness and privacy.
 
-## Download
+## Download & Install
 
+### Windows
 **[Download Grim for Windows](https://github.com/ItzArrav/Grim/raw/main/dist/grim.exe)** - single `.exe`, no install. Just run it.
 
 The binary is committed at [dist/grim.exe](dist/grim.exe), so the link always serves the latest GPU-enabled (`whisper-rs/vulkan`) build. Put it in a folder you own (next to `grim.toml` and a `models` folder), or just run it and download models from the Models page.
+
+### Linux (Linux Mint XFCE, Ubuntu, Fedora)
+Run the unified setup script (installs `apt` / `dnf` dependencies, configures `/dev/input/event*` `input` group for global X11 & Wayland hotkeys, downloads the default model, and builds with Vulkan GPU when `glslc` is available):
+
+```bash
+git clone https://github.com/ItzArrav/Grim.git
+cd Grim
+chmod +x scripts/install-linux.sh
+./scripts/install-linux.sh
+```
+
+- **Linux Mint XFCE (X11):** uses `evdev` hotkeys + `xdotool` / `xclip` + PipeWire/Pulse monitor loopback + `.desktop` autostart cleanly.
+- **Ubuntu & Fedora (Wayland / X11):** uses `evdev` hotkeys + `ydotool`/`wtype`/`wl-clipboard` (Wayland) or `xdotool` (X11) + StatusNotifier (`ksni`) tray. On Wayland, run `systemctl --user enable --now ydotool` (or start `ydotoold`) for typing/Enter injection, and log out/in once after joining the `input` group.
 
 ## What it does today
 
@@ -24,7 +38,7 @@ The binary is committed at [dist/grim.exe](dist/grim.exe), so the link always se
 - **Whisper mode (quiet speaking) & Romanized Hinglish**: enable **Whisper mode** in Settings to amplify soft late-night whispering cleanly, pick any Whisper ISO language code (`en`, `hi`, `es`, `fr`, `de`, `ja`, `zh`, `ar`, ...), or flip **Romanized Hinglish** on with one click.
 - **Meeting Notetaker (Mic + WASAPI system audio loopback)**: capture live meetings with microphone + system audio loopback straight to timestamped Markdown under `notes/meeting-YYYY-MM-DD-HHMM.md` from the tray or dashboard.
 - **Optional Cloud engine & AI text polish (off by default)**: any OpenAI-compatible transcription (`/audio/transcriptions`) or chat (`/chat/completions`, Groq by default) endpoint for spoken rewrites (`"rewrite formally..."`, `"make this a bullet list..."`) and automatic meeting summaries — zero extra local RAM.
-- **Windows startup**: toggle **Launch at Windows login** (`HKCU\...\Run\Grim`) to start silently in the background tray without opening a window.
+- **OS startup**: toggle **Launch at login** (`HKCU\...\Run\Grim` on Windows, `~/.config/autostart/grim.desktop` on Linux) to start silently in the background tray without opening a window.
 - **Floating ambient pill & sound cues**: click-through Win32 layered bottom pill (`WS_EX_NOACTIVATE`) with live reactive waveform bars, soft edge aura, and gentle start/stop audio chimes (0% CPU and hidden when idle; toggleable in Settings).
 - **Tray mic indication & single instance**: orange dot while listening, blue while transcribing/counting down, plus on-demand native `egui`/`eframe` dashboard (`Dictation`, `History`, `Models`, `Settings`).
 
@@ -232,7 +246,8 @@ so it never appears on a command line.
   clipboard contents (images/files) are not restored, and very slow apps may paste the old text.
   Use `method = "type"` if that matters.
 - Cloud transcription and optional Cloud AI polish require internet and an API key; both are off by default.
-- Android and Linux builds are not yet implemented (current hooks, SendInput, and WASAPI loopback target Windows).
+- **Android mobile companion:** Android builds are not yet implemented.
+- **Linux desktop notes:** compiled/tested targets should run `scripts/install-linux.sh` (Mint XFCE uses `xdotool` + `xclip`; Wayland on Ubuntu/Fedora needs `ydotoold` or `wtype` + `wl-clipboard`, and non-exclusive `evdev` hotkeys require membership in the `input` group). The transparent floating pill overlay is currently Windows-only (`overlay.rs` still plays PipeWire/Pulse audio chimes cleanly on Linux).
 - Cancel is available from the dashboard (Esc / the pill's ×) and the tray stop; a press shorter than 0.35 s or silence-only audio is ignored.
 - The dashboard is a native desktop window only: no WebView or web backend.
 
@@ -260,8 +275,8 @@ Files: `src/main.rs` (orchestrator + CLI), `hotkey.rs` (hook + trigger parser), 
 
 ## Roadmap
 
-- **Voice commands, smart cleanup, context & meetings (done):** immediate/delayed Enter, edit shortcuts, spoken links, loop/clause dedup, inline corrections & spoken lists, Personal Dictionary/Snippets/Replacements UI, per-app punctuation, Meeting Notetaker + WASAPI loopback, Windows auto-start, optional Cloud AI polish & meeting summaries.
-- **Next:** Android companion (IME + Accessibility / MediaProjection loopback) & Linux port (`evdev`/`ydotool` + PipeWire).
+- **Windows, Linux desktop & Flow parity (done):** immediate/delayed Enter, web search, highlighted-text Command Mode, edit shortcuts, spoken links, loop/clause dedup, inline corrections & spoken lists, per-app writing styles, Whisper mode, Dictionary/Snippets/Replacements UI, Meeting Notetaker + loopback, autostart, floating pill + chimes, optional Cloud AI polish & summaries, and Linux (`evdev` + `xdotool`/`ydotool` + PipeWire) port.
+- **Next:** Linux floating pill window (`layer-shell` / X11 overlay) and Android companion (IME + Accessibility / MediaProjection loopback).
 
 
 ## Design budgets

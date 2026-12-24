@@ -178,7 +178,8 @@ fn run() -> Result<()> {
         eprintln!("[grim] tray icon unavailable: {e:#}");
     }
 
-    // Second-instance "show dashboard" signal (named Win32 event).
+    // Second-instance "show dashboard" signal (named Win32 event on Windows, Unix socket on Linux).
+    #[cfg(windows)]
     if !primary.event.is_null() {
         let h = primary.event as usize;
         let tx = app_tx.clone();
@@ -194,6 +195,20 @@ fn run() -> Result<()> {
                     {
                         break;
                     }
+                    if tx.send(AppCommand::OpenUi).is_err() {
+                        break;
+                    }
+                }
+            });
+    }
+    #[cfg(unix)]
+    if let Some(listener) = primary.listener.take() {
+        let tx = app_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("show-event".into())
+            .spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    drop(stream);
                     if tx.send(AppCommand::OpenUi).is_err() {
                         break;
                     }
@@ -1375,20 +1390,25 @@ fn dump_wav(audio_16k: &[f32], dir: &Path) -> Result<()> {
 
 // --------------------------- single instance ---------------------------
 
+#[cfg(windows)]
 struct PrimaryHandles {
     /// Held for the whole process lifetime: the named mutex is what makes Grim single-instance.
     _mutex: windows_sys::Win32::Foundation::HANDLE,
     event: windows_sys::Win32::Foundation::HANDLE,
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 const MUTEX_NAME: &str = "Local\\GrimSingleInstanceMutex";
+#[cfg(windows)]
 const EVENT_NAME: &str = "Local\\GrimShowDashboardEvent";
 
 /// Returns `Some` when this is the first instance, `None` when another Grim is already running.
+#[cfg(windows)]
 fn try_become_primary() -> Option<PrimaryHandles> {
     unsafe {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
@@ -1413,6 +1433,7 @@ fn try_become_primary() -> Option<PrimaryHandles> {
     }
 }
 
+#[cfg(windows)]
 fn signal_existing_show() {
     unsafe {
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -1424,6 +1445,49 @@ fn signal_existing_show() {
             CloseHandle(ev);
         }
     }
+}
+
+#[cfg(unix)]
+struct PrimaryHandles {
+    listener: Option<std::os::unix::net::UnixListener>,
+    sock_path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for PrimaryHandles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.sock_path);
+    }
+}
+
+#[cfg(unix)]
+fn unix_socket_path() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        return PathBuf::from(dir).join("grim.sock");
+    }
+    let uid = unsafe { libc::getuid() };
+    std::env::temp_dir().join(format!("grim-{uid}.sock"))
+}
+
+#[cfg(unix)]
+fn try_become_primary() -> Option<PrimaryHandles> {
+    let sock_path = unix_socket_path();
+    if sock_path.exists() {
+        if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
+            return None;
+        }
+        let _ = std::fs::remove_file(&sock_path);
+    }
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).ok();
+    Some(PrimaryHandles {
+        listener,
+        sock_path,
+    })
+}
+
+#[cfg(unix)]
+fn signal_existing_show() {
+    let _ = std::os::unix::net::UnixStream::connect(unix_socket_path());
 }
 
 // --------------------------- CLI ---------------------------

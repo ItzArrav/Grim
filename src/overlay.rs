@@ -5,23 +5,37 @@
 //! out. When idle, the window is hidden and the thread sleeps with 0% CPU and zero GDI bitmap
 //! allocation.
 
-use std::ffi::c_void;
-use std::ptr::{null, null_mut};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
+use crossbeam_channel::{bounded, Sender};
+#[cfg(windows)]
+use std::ffi::c_void;
+#[cfg(windows)]
+use std::ptr::{null, null_mut};
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
+#[cfg(windows)]
 use std::thread;
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+#[cfg(windows)]
+use crossbeam_channel::Receiver;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+#[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+#[cfg(windows)]
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, PeekMessageW, RegisterClassW, ShowWindow,
     SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow, HTTRANSPARENT, MSG, PM_REMOVE,
@@ -29,7 +43,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::state::{lock, Phase, Shared};
+#[cfg(windows)]
+use crate::state::{lock, Phase};
+use crate::state::Shared;
 
 const LOGICAL_W: f32 = 760.0;
 const LOGICAL_H: f32 = 168.0;
@@ -94,6 +110,7 @@ pub fn play_cue(start: bool, enabled: bool) {
     } else {
         STOP_CHIME.get_or_init(|| build_chime_wav(660.0, 440.0, 68, 0.18))
     };
+    #[cfg(windows)]
     // SAFETY: `wav` lives inside a static `OnceLock` for the remainder of the process.
     unsafe {
         PlaySoundW(
@@ -102,21 +119,55 @@ pub fn play_cue(start: bool, enabled: bool) {
             SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
         );
     }
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::{Command, Stdio};
+        let path = std::env::temp_dir().join(if start {
+            "grim-cue-start.wav"
+        } else {
+            "grim-cue-stop.wav"
+        });
+        if !path.exists() {
+            let _ = std::fs::write(&path, wav);
+        }
+        // Try PipeWire (`pw-play`), then Pulse (`paplay`), then ALSA (`aplay`) quietly.
+        for bin in ["pw-play", "paplay", "aplay"] {
+            if Command::new(bin)
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
 }
 
 /// Launches the overlay thread and returns a wake sender used whenever phase/config changes.
 pub fn spawn(shared: Arc<Shared>) -> Sender<()> {
     let (tx, rx) = bounded::<()>(8);
-    let _ = thread::Builder::new()
-        .name("overlay".into())
-        .spawn(move || run_overlay(shared, rx));
+    #[cfg(windows)]
+    {
+        let _ = thread::Builder::new()
+            .name("overlay".into())
+            .spawn(move || run_overlay(shared, rx));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (shared, rx);
+    }
     tx
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -129,6 +180,7 @@ unsafe extern "system" fn wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+#[cfg(windows)]
 struct DibSurface {
     hdc: HDC,
     bmp: HBITMAP,
@@ -138,6 +190,7 @@ struct DibSurface {
     h: i32,
 }
 
+#[cfg(windows)]
 impl DibSurface {
     fn new(w: i32, h: i32) -> Option<Self> {
         // SAFETY: allocates a top-down 32-bit ARGB DIB section matched to a memory DC.
@@ -186,6 +239,7 @@ impl DibSurface {
     }
 }
 
+#[cfg(windows)]
 impl Drop for DibSurface {
     fn drop(&mut self) {
         // SAFETY: restores the DC's original object and frees GDI handles.
@@ -203,6 +257,7 @@ impl Drop for DibSurface {
     }
 }
 
+#[cfg(windows)]
 fn current_work_area() -> (RECT, f32) {
     let mut rc = RECT {
         left: 0,
@@ -218,6 +273,7 @@ fn current_work_area() -> (RECT, f32) {
     (rc, dpi as f32 / 96.0)
 }
 
+#[cfg(windows)]
 fn create_overlay_window() -> Option<HWND> {
     // SAFETY: registers a local window class and creates a click-through layered popup window.
     unsafe {
@@ -265,6 +321,7 @@ fn create_overlay_window() -> Option<HWND> {
     }
 }
 
+#[cfg(windows)]
 fn pump_messages() {
     // SAFETY: drains queued messages for this thread's overlay window.
     unsafe {
@@ -276,6 +333,7 @@ fn pump_messages() {
     }
 }
 
+#[cfg(windows)]
 fn run_overlay(shared: Arc<Shared>, wake_rx: Receiver<()>) {
     let Some(hwnd) = create_overlay_window() else {
         eprintln!("[grim] overlay window creation failed");
@@ -445,6 +503,7 @@ fn aura_color(mode: VisualMode) -> [f32; 3] {
     }
 }
 
+#[cfg(windows)]
 fn update_bars(
     bars: &mut [f32; BAR_COUNT],
     level: f32,
@@ -507,6 +566,7 @@ fn sd_round_box(px: f32, py: f32, half_w: f32, half_h: f32, radius: f32) -> f32 
 }
 
 /// Renders one pre-multiplied BGRA frame into `buf` (`w * h` pixels).
+#[allow(dead_code)]
 pub fn render_frame(
     buf: &mut [u32],
     w: usize,
