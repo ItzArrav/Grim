@@ -3,6 +3,14 @@
 Hold a key, talk (English, Hindi, Hinglish, or 90+ Whisper languages), release, and polished text lands cleanly in whatever app has focus.
 Local-first (`whisper.cpp`, CPU + Vulkan GPU), no Electron/WebView, no heavy local LLM, no telemetry. Built to idle around ~12 MB RAM in the tray while beating cloud dictation tools on responsiveness and privacy.
 
+<p align="center">
+  <img src="docs/screenshots/dashboard-ready.jpg" alt="Grim Dictation Dashboard (Ready)" width="49%" />
+  <img src="docs/screenshots/dashboard-listening.jpg" alt="Grim Dictation Dashboard (Listening Live)" width="49%" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/floating-pill.png" alt="Grim Floating Bottom Waveform Pill" width="220" />
+</p>
+
 ## Download & Install
 
 ### Windows
