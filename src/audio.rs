@@ -551,15 +551,17 @@ pub fn boost_quiet_audio(samples: &mut [f32]) {
 }
 
 /// Runs pure-Rust RNNoise (`nnnoiseless`) denoising over 16 kHz mono audio in-place.
-/// Upsamples cleanly 3x to 48 kHz (RNNoise's native rate), filters 10 ms frames, and downsamples.
+/// Prepends 5 silent warm-up frames so RNNoise's RNN state never attenuates word onsets.
 pub fn denoise_16k(samples: &mut [f32]) {
     if samples.len() < 160 {
         return;
     }
     const FRAME: usize = 480; // nnnoiseless native 48 kHz 10 ms frame
+    const WARMUP_FRAMES: usize = 5; // 50 ms guard so opening consonants ('s', 'f', 't') stay intact
     let n = samples.len();
     let up_len = n * 3;
-    let mut up = Vec::with_capacity(up_len + FRAME);
+    let mut up = Vec::with_capacity(WARMUP_FRAMES * FRAME + up_len + FRAME);
+    up.resize(WARMUP_FRAMES * FRAME, 0.0);
     for i in 0..n {
         let a = samples[i] * 32768.0;
         let b = samples.get(i + 1).copied().unwrap_or(samples[i]) * 32768.0;
@@ -574,10 +576,12 @@ pub fn denoise_16k(samples: &mut [f32]) {
 
     let mut state = nnnoiseless::DenoiseState::new();
     let mut out_frame = [0.0f32; FRAME];
-    let mut filtered = Vec::with_capacity(up.len());
-    for chunk in up.chunks_exact(FRAME) {
+    let mut filtered = Vec::with_capacity(up_len + FRAME);
+    for (idx, chunk) in up.chunks_exact(FRAME).enumerate() {
         state.process_frame(&mut out_frame, chunk);
-        filtered.extend_from_slice(&out_frame);
+        if idx >= WARMUP_FRAMES {
+            filtered.extend_from_slice(&out_frame);
+        }
     }
 
     let inv = 1.0 / (3.0 * 32768.0);
@@ -586,6 +590,36 @@ pub fn denoise_16k(samples: &mut [f32]) {
         let avg = (filtered[j] + filtered[j + 1] + filtered[j + 2]) * inv;
         *dst = avg.clamp(-1.0, 1.0);
     }
+}
+
+/// Trims leading and trailing dead silence while preserving a 180 ms onset/tail margin.
+/// Shrinks whisper's `audio_ctx` on short voice commands and prevents trailing hallucinations.
+pub fn trim_silence_16k(samples: &[f32], min_rms: f32) -> Vec<f32> {
+    if samples.len() <= TARGET_RATE as usize / 2 {
+        return samples.to_vec();
+    }
+    const STEP: usize = 320; // 20 ms at 16 kHz
+    const PAD: usize = 2880; // 180 ms guard on each side
+    let thresh = (min_rms * 1.4).max(0.001);
+    let mut first_active = None;
+    let mut last_active = 0usize;
+    for (idx, frame) in samples.chunks(STEP).enumerate() {
+        if rms(frame) >= thresh {
+            if first_active.is_none() {
+                first_active = Some(idx * STEP);
+            }
+            last_active = ((idx + 1) * STEP).min(samples.len());
+        }
+    }
+    let Some(start) = first_active else {
+        return samples.to_vec();
+    };
+    let from = start.saturating_sub(PAD);
+    let to = (last_active + PAD).min(samples.len());
+    if to <= from || (to - from) < (TARGET_RATE as usize / 4) {
+        return samples.to_vec();
+    }
+    samples[from..to].to_vec()
 }
 
 /// Cheap box-filter + linear interpolation resampler to 16 kHz mono.
@@ -862,5 +896,16 @@ mod tests {
         assert_eq!(buf.len(), 1600);
         assert!(rms(&buf) > 0.05);
         assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn trim_silence_16k_cuts_dead_margins() {
+        let mut audio = vec![0.0f32; 16_000 * 3];
+        for s in &mut audio[16_000..16_000 + 8_000] {
+            *s = 0.2;
+        }
+        let trimmed = trim_silence_16k(&audio, 0.0008);
+        assert!(trimmed.len() < 16_000);
+        assert!(trimmed.len() >= 8_000);
     }
 }

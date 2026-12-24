@@ -419,7 +419,7 @@ struct Core {
     last_call_platform: Option<(&'static str, Instant)>,
 }
 
-fn combined_initial_prompt(text: &config::TextConfig) -> String {
+fn combined_initial_prompt(text: &config::TextConfig, language: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     let base = text.initial_prompt.trim();
     if !base.is_empty() {
@@ -440,6 +440,12 @@ fn combined_initial_prompt(text: &config::TextConfig) -> String {
     if !dict.is_empty() {
         parts.push(format!("Terms: {}.", dict.join(", ")));
     }
+    if text.voice_commands && (!base.is_empty() || !language.eq_ignore_ascii_case("auto")) {
+        parts.push(
+            "Commands: enter, press enter, hit enter, send, send it, send after 30 seconds, meeting is on, meeting is over, stop meeting, scratch that."
+                .to_string(),
+        );
+    }
     parts.join(" ")
 }
 
@@ -450,7 +456,7 @@ fn worker_config(cfg: &Config, model_path: &Path) -> asr::WorkerConfig {
         model_path: model_path.to_path_buf(),
         threads: cfg.model.threads,
         language: cfg.model.language.clone(),
-        initial_prompt: combined_initial_prompt(&cfg.text),
+        initial_prompt: combined_initial_prompt(&cfg.text, &cfg.model.language),
         flash_attn: cfg.model.flash_attn,
         use_gpu: cfg.model.use_gpu,
         beam_size: cfg.model.beam_size,
@@ -643,7 +649,7 @@ impl Core {
                 let prompt_override = if terms.is_empty() {
                     None
                 } else {
-                    let base = combined_initial_prompt(&self.cfg.text);
+                    let base = combined_initial_prompt(&self.cfg.text, &self.cfg.model.language);
                     let joined = terms.join(", ");
                     Some(if base.is_empty() {
                         format!("Project files and identifiers: {joined}.")
@@ -1080,8 +1086,11 @@ impl Core {
         let min_rms = if self.cfg.audio.whisper_mode { 0.00018 } else { 0.0008 };
         let tail_silent = audio16k.len() < (audio::TARGET_RATE as usize / 3)
             || audio::rms(&audio16k) < min_rms;
-        if !tail_silent && self.cfg.audio.whisper_mode {
-            audio::boost_quiet_audio(&mut audio16k);
+        if !tail_silent {
+            audio16k = audio::trim_silence_16k(&audio16k, min_rms);
+            if self.cfg.audio.whisper_mode {
+                audio::boost_quiet_audio(&mut audio16k);
+            }
         }
 
         if act.next_seq == 0 && tail_silent {
@@ -2101,7 +2110,7 @@ fn transcribe_file(cfg: &Config, model_path: &std::path::Path, wav: &std::path::
             model_path: model_path.to_path_buf(),
             threads: cfg.model.threads,
             language: cfg.model.language.clone(),
-            initial_prompt: combined_initial_prompt(&cfg.text),
+            initial_prompt: combined_initial_prompt(&cfg.text, &cfg.model.language),
             flash_attn: cfg.model.flash_attn,
             use_gpu: cfg.model.use_gpu,
             beam_size: cfg.model.beam_size,

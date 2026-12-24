@@ -15,7 +15,7 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
 };
 
 /// whisper.cpp logs every model detail to stderr by default; a dictation app should stay quiet.
@@ -205,7 +205,7 @@ impl AsrEngine {
         // split into 30 s windows by whisper, so it keeps the default.
         if audio_16k.len() <= 30 * 16_000 {
             let secs = audio_16k.len() as f32 / 16_000.0;
-            let audio_ctx = (((secs.ceil() as i32) + 1) * 50).min(1500);
+            let audio_ctx = (((secs + 0.6).ceil() as i32) * 50).clamp(100, 1500);
             params.set_audio_ctx(audio_ctx);
         }
 
@@ -244,18 +244,36 @@ pub fn spawn_worker(
         .name("asr-worker".into())
         .spawn(move || {
             #[cfg(windows)]
-            // SAFETY: GetCurrentThread pseudo-handle is always valid for the calling thread.
+            // Normal priority prevents browsers/IDEs from starving GPU/CPU transcription dispatch.
             unsafe {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let _ = libc::nice(10);
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
             }
 
             let mut cfg = initial;
             let mut engine: Option<AsrEngine> = None;
             let mut last_used = Instant::now();
+
+            // Preload local whisper weights + compile GPU shaders right away so the first dictation is fast.
+            let preload_local = cfg.unload_after_minutes == 0
+                && (cfg.engine == crate::config::Engine::Local
+                    || (cfg.engine == crate::config::Engine::FastLocal
+                        && cfg.fast_cmd.trim().is_empty()))
+                && cfg.model_path.exists();
+            if preload_local {
+                thread::sleep(Duration::from_millis(250));
+                let t0 = Instant::now();
+                if let Ok(mut eng) = AsrEngine::load(&cfg) {
+                    if cfg.use_gpu {
+                        let _ = eng.transcribe(&[0.0f32; 8000]);
+                    }
+                    eprintln!(
+                        "[asr] preloaded {} in {:.0} ms",
+                        cfg.model_path.display(),
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                    engine = Some(eng);
+                }
+            }
 
             loop {
                 // Wait for a clip or a config change. When idle-unloading is enabled, wake up

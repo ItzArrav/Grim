@@ -1412,10 +1412,17 @@ fn match_delayed_tail(core_refs: &[&str]) -> Option<(usize, Duration)> {
     };
     let verb_start = if after_verb_end >= 2
         && matches!(core_refs[after_verb_end - 2], "press" | "hit")
-        && core_refs[after_verb_end - 1] == "enter"
+        && matches!(core_refs[after_verb_end - 1], "enter" | "inter" | "return")
     {
         Some(after_verb_end - 2)
-    } else if after_verb_end >= 1 && matches!(core_refs[after_verb_end - 1], "send" | "enter") {
+    } else if after_verb_end >= 2
+        && core_refs[after_verb_end - 2] == "send"
+        && matches!(core_refs[after_verb_end - 1], "it" | "that" | "this")
+    {
+        Some(after_verb_end - 2)
+    } else if after_verb_end >= 1
+        && matches!(core_refs[after_verb_end - 1], "send" | "sent" | "enter" | "inter")
+    {
         Some(after_verb_end - 1)
     } else {
         None
@@ -1441,8 +1448,13 @@ pub fn parse_command(text: &str) -> ParsedCommand {
     let core_refs: Vec<&str> = cores.iter().map(|s| s.as_str()).collect();
     let n = core_refs.len();
 
-    // 0) Standalone edit/selection commands (only when the utterance IS the command).
-    let standalone_action = match core_refs.as_slice() {
+    let trimmed_cmd = match core_refs.as_slice() {
+        ["hey", "grim", rest @ ..] | ["grim", rest @ ..] => rest,
+        other => other,
+    };
+
+    // 0) Standalone edit/selection/send commands (only when the utterance IS the command).
+    let standalone_action = match trimmed_cmd {
         ["undo"] | ["undo", "that"] | ["delete", "that"] | ["scratch", "that"] => {
             Some(CommandAction::UndoLast)
         }
@@ -1450,6 +1462,30 @@ pub fn parse_command(text: &str) -> ParsedCommand {
         ["copy", "that"] | ["copy", "all"] => Some(CommandAction::Copy),
         ["cut", "that"] => Some(CommandAction::Cut),
         ["paste", "that"] => Some(CommandAction::Paste),
+        ["enter"]
+        | ["inter"]
+        | ["ender"]
+        | ["return"]
+        | ["press", "enter"]
+        | ["hit", "enter"]
+        | ["press", "inter"]
+        | ["hit", "inter"]
+        | ["press", "return"]
+        | ["hit", "return"]
+        | ["and", "enter"]
+        | ["send"]
+        | ["sent"]
+        | ["sin"]
+        | ["cent"]
+        | ["submit"]
+        | ["send", "it"]
+        | ["send", "that"]
+        | ["send", "this"]
+        | ["send", "now"]
+        | ["send", "message"]
+        | ["send", "enter"]
+        | ["enter", "send"]
+        | ["go", "send"] => Some(CommandAction::SendNow),
         _ => None,
     };
     if let Some(action) = standalone_action {
@@ -1459,38 +1495,50 @@ pub fn parse_command(text: &str) -> ParsedCommand {
         };
     }
 
-    let trimmed_cmd = match core_refs.as_slice() {
-        ["hey", "grim", rest @ ..] | ["grim", rest @ ..] => rest,
-        other => other,
-    };
     let meeting_action = match trimmed_cmd {
         ["meeting", "is", "on"]
         | ["the", "meeting", "is", "on"]
+        | ["meetings", "on"]
+        | ["meeting's", "on"]
         | ["meeting", "on"]
         | ["meeting", "started"]
+        | ["turn", "on", "meeting"]
+        | ["turn", "on", "meeting", "notes"]
         | ["start", "meeting"]
         | ["start", "the", "meeting"]
         | ["start", "a", "meeting"]
+        | ["start", "meetings"]
         | ["start", "meeting", "notes"]
+        | ["start", "recording"]
         | ["start", "recording", "meeting"]
         | ["start", "recording", "the", "meeting"]
         | ["record", "meeting"]
         | ["record", "the", "meeting"]
         | ["record", "this", "meeting"]
+        | ["record", "call"]
+        | ["record", "the", "call"]
         | ["record", "meeting", "notes"]
         | ["take", "meeting", "notes"] => Some(CommandAction::StartMeeting),
         ["meeting", "is", "over"]
         | ["the", "meeting", "is", "over"]
+        | ["meetings", "over"]
+        | ["meeting's", "over"]
         | ["meeting", "over"]
         | ["meeting", "ended"]
+        | ["meeting", "is", "off"]
+        | ["meeting", "off"]
         | ["stop", "meeting"]
         | ["stop", "the", "meeting"]
+        | ["stop", "meetings"]
         | ["stop", "meeting", "notes"]
         | ["stop", "recording", "meeting"]
+        | ["stop", "recording", "the", "meeting"]
         | ["end", "meeting"]
         | ["end", "the", "meeting"]
         | ["finish", "meeting"]
-        | ["save", "meeting", "notes"] => Some(CommandAction::StopMeeting),
+        | ["save", "meeting"]
+        | ["save", "meeting", "notes"]
+        | ["close", "meeting"] => Some(CommandAction::StopMeeting),
         _ => None,
     };
     if let Some(action) = meeting_action {
@@ -1500,7 +1548,7 @@ pub fn parse_command(text: &str) -> ParsedCommand {
         };
     }
 
-    // 1) Delayed send: "... [send|enter|press enter|hit enter] [after|in]? <duration>"
+    // 1) Delayed send: "... [send [it|that|this]|enter|press enter|hit enter] [after|in]? <duration>"
     if let Some((mut cut_idx, dur)) = match_delayed_tail(&core_refs) {
         while let Some((prev_cut, prev_dur)) = match_delayed_tail(&core_refs[..cut_idx]) {
             if prev_dur != dur {
@@ -1519,31 +1567,32 @@ pub fn parse_command(text: &str) -> ParsedCommand {
         };
     }
 
-    // 2) Immediate send: "... [press enter | hit enter | send it | send now | enter | send]"
-    // Also accept common ASR variants ("inter", Devanagari enter/send).
+    // 2) Immediate send: "... [press enter | hit enter | press return | send it | send that | send now | enter | send]"
     const ENTER_DEV: &str = "\u{90f}\u{902}\u{91f}\u{930}";
     const SEND_DEV: &str = "\u{938}\u{947}\u{902}\u{921}";
-    let is_enter_word = |w: &str| matches!(w, "enter" | "inter" | ENTER_DEV);
+    let is_enter_word = |w: &str| matches!(w, "enter" | "inter" | "ender" | ENTER_DEV);
     let is_send_word = |w: &str| matches!(w, "send" | SEND_DEV);
 
-    let cut_idx = if n >= 2
-        && ((matches!(core_refs[n - 2], "press" | "hit") && is_enter_word(core_refs[n - 1]))
-            || (is_send_word(core_refs[n - 2]) && matches!(core_refs[n - 1], "it" | "now")))
-    {
-        Some(n - 2)
-    } else if n >= 1 && (is_enter_word(core_refs[n - 1]) || is_send_word(core_refs[n - 1])) {
-        Some(n - 1)
-    } else {
-        None
-    };
+    let mut idx = n;
+    loop {
+        if idx >= 2
+            && matches!(core_refs[idx - 2], "press" | "hit")
+            && (is_enter_word(core_refs[idx - 1]) || core_refs[idx - 1] == "return")
+        {
+            idx -= 2;
+        } else if idx >= 2
+            && is_send_word(core_refs[idx - 2])
+            && matches!(core_refs[idx - 1], "it" | "that" | "this" | "now" | "message")
+        {
+            idx -= 2;
+        } else if idx >= 1 && (is_enter_word(core_refs[idx - 1]) || is_send_word(core_refs[idx - 1])) {
+            idx -= 1;
+        } else {
+            break;
+        }
+    }
 
-    if let Some(mut idx) = cut_idx {
-        while idx > 0 && is_enter_word(core_refs[idx]) && is_enter_word(core_refs[idx - 1]) {
-            idx -= 1;
-        }
-        while idx > 0 && is_send_word(core_refs[idx]) && is_send_word(core_refs[idx - 1]) {
-            idx -= 1;
-        }
+    if idx < n {
         let cut_byte = spans[idx].0;
         let mut prefix = trim_cmd_prefix(&trimmed[..cut_byte]);
         if !prefix.contains(' ') && is_dotted_domain_token(&prefix).is_some() && prefix.ends_with('.') {
@@ -2002,5 +2051,22 @@ mod tests {
 
         let off = parse_command("Meeting is over.");
         assert_eq!(off.action, CommandAction::StopMeeting);
+
+        assert_eq!(parse_command("Sin.").action, CommandAction::SendNow);
+        assert_eq!(parse_command("Inter.").action, CommandAction::SendNow);
+        assert_eq!(
+            parse_command("Hello bro send enter."),
+            ParsedCommand {
+                text: "Hello bro".into(),
+                action: CommandAction::SendNow,
+            }
+        );
+        assert_eq!(
+            parse_command("Hi team send it after 30 seconds."),
+            ParsedCommand {
+                text: "Hi team".into(),
+                action: CommandAction::SendAfter(Duration::from_secs(30)),
+            }
+        );
     }
 }
