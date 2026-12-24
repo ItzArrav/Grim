@@ -20,9 +20,9 @@ use std::sync::{Arc, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 use transcribe_cpp::{
-    Backend, CommitPolicy, DeviceType, ExtSlot, Feature, Model, ModelOptions,
-    ParakeetBufferedStreamOptions, ParakeetVocabularyOptions, RunExtension, RunOptions, Session,
-    SessionOptions, StreamExtension, StreamOptions, TimestampKind, WhisperRunOptions,
+    Backend, DeviceType, ExtSlot, Feature, Model, ModelOptions, ParakeetVocabularyOptions,
+    RunExtension, RunOptions, Session, SessionOptions, StreamOptions, TimestampKind,
+    WhisperRunOptions,
 };
 
 #[cfg(windows)]
@@ -30,13 +30,8 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
 };
 
-/// 400 ms trailing silence at 16 kHz for Parakeet Unified English so the model always has
-/// right-context frames to emit the final word and its closing punctuation mark.
+/// 400 ms trailing silence at 16 kHz for offline Parakeet runs.
 const UNIFIED_ENGLISH_TRAILING_SILENCE_SAMPLES: usize = 6_400;
-const PARAKEET_VOCAB_BOOST: f32 = 1.5;
-const PARAKEET_STREAM_LEFT_MS: i32 = 5_600;
-const PARAKEET_STREAM_CHUNK_MS: i32 = 560;
-const PARAKEET_STREAM_RIGHT_MS: i32 = 560;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -88,6 +83,7 @@ pub struct WorkerConfig {
     pub language: String,
     pub initial_prompt: String,
     pub dictionary: Vec<String>,
+    pub replacements: Vec<(String, String)>,
     pub flash_attn: bool,
     /// Run on the GPU when the build has a GPU backend and the machine has a device.
     pub use_gpu: bool,
@@ -109,6 +105,7 @@ pub fn model_display_name(path: &Path) -> String {
 }
 
 /// True if the model filename identifies a streaming-capable Parakeet model.
+#[cfg(test)]
 pub fn model_supports_streaming(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
@@ -168,7 +165,6 @@ pub struct AsrEngine {
     session: Session,
     arch: String,
     supports_streaming: bool,
-    accepts_parakeet_buffered: bool,
     accepts_parakeet_vocab: bool,
     accepts_whisper_ext: bool,
     supports_context_prompt: bool,
@@ -178,6 +174,7 @@ pub struct AsrEngine {
     language: Option<String>,
     initial_prompt: Option<String>,
     dictionary: Vec<String>,
+    replacements: Vec<(String, String)>,
     is_gpu: bool,
 }
 
@@ -242,11 +239,6 @@ impl AsrEngine {
             .as_ref()
             .and_then(|c| c.languages.first().cloned())
             .or_else(|| (arch == "parakeet").then(|| "en".to_string()));
-        let accepts_parakeet_buffered = arch == "parakeet"
-            && model.accepts_ext(
-                ExtSlot::Stream,
-                transcribe_cpp::sys::TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM,
-            );
         let accepts_parakeet_vocab = arch == "parakeet"
             && model.accepts_ext(
                 ExtSlot::Run,
@@ -260,7 +252,6 @@ impl AsrEngine {
             session,
             arch,
             supports_streaming,
-            accepts_parakeet_buffered,
             accepts_parakeet_vocab,
             accepts_whisper_ext,
             supports_context_prompt,
@@ -270,6 +261,7 @@ impl AsrEngine {
             language: None,
             initial_prompt: None,
             dictionary: Vec::new(),
+            replacements: Vec::new(),
             is_gpu,
         };
         engine.update_runtime(cfg);
@@ -308,6 +300,15 @@ impl AsrEngine {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        self.replacements = cfg
+            .replacements
+            .iter()
+            .filter_map(|(from, to)| {
+                let f = from.trim();
+                let t = to.trim();
+                (!f.is_empty() && !t.is_empty()).then(|| (f.to_string(), t.to_string()))
+            })
+            .collect();
     }
 
     fn build_run_options(&self, prompt_override: Option<&str>, for_stream: bool) -> RunOptions {
@@ -323,11 +324,18 @@ impl AsrEngine {
             .map(str::to_string)
             .or_else(|| self.initial_prompt.clone());
 
-        if self.accepts_parakeet_vocab && !self.dictionary.is_empty() {
-            opts.vocabulary = self.dictionary.clone();
+        if self.accepts_parakeet_vocab
+            && (!self.dictionary.is_empty() || !self.replacements.is_empty())
+        {
+            let (vocab, sounds_like) =
+                build_parakeet_vocab(&self.dictionary, &self.replacements);
+            opts.vocabulary = vocab;
             opts.family = Some(RunExtension::ParakeetVocabulary(
                 ParakeetVocabularyOptions {
-                    boost: Some(PARAKEET_VOCAB_BOOST),
+                    // Use the model's family default boost (-1 / None) matching Hex "normal",
+                    // and attach replacement mishearings as declared `sounds_like` spellings.
+                    boost: None,
+                    sounds_like,
                     ..Default::default()
                 },
             ));
@@ -407,23 +415,41 @@ impl AsrEngine {
 
     fn open_stream(&mut self) -> Result<transcribe_cpp::Stream<'_>> {
         let run_opts = self.build_run_options(None, true);
-        let stream_opts = if self.accepts_parakeet_buffered {
-            StreamOptions {
-                commit_policy: CommitPolicy::Auto,
-                stable_prefix_agreement_n: 0,
-                family: Some(StreamExtension::ParakeetBuffered(
-                    ParakeetBufferedStreamOptions {
-                        left_ms: Some(PARAKEET_STREAM_LEFT_MS),
-                        chunk_ms: Some(PARAKEET_STREAM_CHUNK_MS),
-                        right_ms: Some(PARAKEET_STREAM_RIGHT_MS),
-                    },
-                )),
-            }
-        } else {
-            StreamOptions::default()
-        };
-        Ok(self.session.stream(&run_opts, &stream_opts)?)
+        // Use model defaults (L=5.6s / C=1.04s / R=1.04s for parakeet-unified-en) for highest accuracy.
+        Ok(self.session.stream(&run_opts, &StreamOptions::default())?)
     }
+}
+
+fn build_parakeet_vocab(
+    dictionary: &[String],
+    replacements: &[(String, String)],
+) -> (Vec<String>, Vec<(usize, String)>) {
+    let mut vocab: Vec<String> = Vec::new();
+    let mut sounds_like: Vec<(usize, String)> = Vec::new();
+
+    for word in dictionary {
+        let w = word.trim();
+        if !w.is_empty() && !vocab.iter().any(|existing| existing == w) {
+            vocab.push(w.to_string());
+        }
+    }
+    for (from, to) in replacements {
+        let from_t = from.trim();
+        let to_t = to.trim();
+        if to_t.is_empty() {
+            continue;
+        }
+        let idx = if let Some(pos) = vocab.iter().position(|v| v == to_t) {
+            pos
+        } else {
+            vocab.push(to_t.to_string());
+            vocab.len() - 1
+        };
+        if from_t.chars().count() >= 2 {
+            sounds_like.push((idx, from_t.to_string()));
+        }
+    }
+    (vocab, sounds_like)
 }
 
 fn update_streaming_flag(flag: &Option<Arc<AtomicBool>>, engine: Option<&AsrEngine>) {
@@ -729,6 +755,7 @@ fn run_live_stream(
     results: &Sender<WorkerResult>,
 ) -> (Option<WorkerConfig>, Option<AsrMsg>) {
     let is_parakeet = eng.arch == "parakeet";
+    let _ = is_parakeet;
     let arch = eng.arch.clone();
     let lang = eng
         .language
@@ -818,16 +845,6 @@ fn run_live_stream(
                         let _ = results.send(WorkerResult::Complete {
                             session_id,
                             outcome: Err(format!("stream tail failed: {e:#}")),
-                        });
-                        return (deferred_cfg, None);
-                    }
-                }
-                if is_parakeet && fed_samples > 0 {
-                    let pad = vec![0.0f32; UNIFIED_ENGLISH_TRAILING_SILENCE_SAMPLES];
-                    if let Err(e) = stream.feed(&pad) {
-                        let _ = results.send(WorkerResult::Complete {
-                            session_id,
-                            outcome: Err(format!("stream pad failed: {e:#}")),
                         });
                         return (deferred_cfg, None);
                     }
@@ -1077,6 +1094,7 @@ mod tests {
             language: "en".into(),
             initial_prompt: String::new(),
             dictionary: Vec::new(),
+            replacements: Vec::new(),
             flash_attn: false,
             use_gpu: false,
             beam_size: 1,
@@ -1110,6 +1128,18 @@ mod tests {
         let parts = split_command_tokens("\"C:\\Program Files\\asr.exe\" --wav \"{wav}\"").unwrap();
         assert_eq!(parts, vec!["C:\\Program Files\\asr.exe", "--wav", "{wav}"]);
         assert!(split_command_tokens("\"unclosed").is_err());
+    }
+
+    #[test]
+    fn build_parakeet_vocab_wires_dictionary_and_sounds_like() {
+        let dict = vec!["Grim".into(), "Technical Guruji".into()];
+        let repls = vec![
+            ("technical rule".into(), "Technical Guruji".into()),
+            ("x".into(), "Short".into()),
+        ];
+        let (vocab, sounds_like) = build_parakeet_vocab(&dict, &repls);
+        assert_eq!(vocab, vec!["Grim", "Technical Guruji", "Short"]);
+        assert_eq!(sounds_like, vec![(1, "technical rule".into())]);
     }
 
     #[test]

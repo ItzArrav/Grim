@@ -649,28 +649,47 @@ fn drain_aligned_raw(samples: &mut Vec<f32>, rate: u32, min_ms: usize) -> Option
     Some(samples.drain(..take_len).collect())
 }
 
-/// Cheap box-filter + linear interpolation resampler to 16 kHz mono.
-/// Good enough for speech; swap for `rubato` if you ever want studio quality.
+fn sinc(x: f64) -> f64 {
+    if x.abs() < 1e-8 {
+        1.0
+    } else {
+        let px = std::f64::consts::PI * x;
+        px.sin() / px
+    }
+}
+
+/// Normalized Lanczos-3 windowed-sinc resampler to 16 kHz mono.
+/// Preserves consonant clarity (3–7.5 kHz) far better than a box average with minimal CPU cost.
 pub fn resample_to_16k(input: &[f32], from: u32) -> Vec<f32> {
     if from == TARGET_RATE || input.is_empty() {
         return input.to_vec();
     }
+    const LOBES: f64 = 3.0;
     let ratio = from as f64 / TARGET_RATE as f64;
     let out_len = ((input.len() as f64) / ratio).floor() as usize;
     let mut out = Vec::with_capacity(out_len);
-    let half = ratio / 2.0;
+    let filter_scale = ratio.max(1.0);
+    let radius = LOBES * filter_scale;
+
     for i in 0..out_len {
         let pos = i as f64 * ratio;
-        // Box average around `pos` acts as a crude anti-alias low-pass.
-        let start = ((pos - half).floor().max(0.0)) as usize;
-        let end = (((pos + half).ceil()) as usize + 1).min(input.len());
-        let mut sum = 0.0f32;
-        let mut n = 0usize;
-        for &v in &input[start..end] {
-            sum += v;
-            n += 1;
+        let lo = (pos - radius).ceil().max(0.0) as isize;
+        let hi = (pos + radius).floor().min((input.len() - 1) as f64) as isize;
+        let mut acc = 0.0f64;
+        let mut wsum = 0.0f64;
+        for j in lo..=hi {
+            let d = (j as f64 - pos) / filter_scale;
+            if d.abs() < LOBES {
+                let w = sinc(d) * sinc(d / LOBES);
+                acc += input[j as usize] as f64 * w;
+                wsum += w;
+            }
         }
-        out.push(if n > 0 { sum / n as f32 } else { 0.0 });
+        out.push(if wsum.abs() > 1e-12 {
+            (acc / wsum) as f32
+        } else {
+            0.0
+        });
     }
     out
 }
@@ -960,5 +979,16 @@ mod tests {
         assert_eq!(drained44.len(), 441 * 9);
         assert_eq!(buf44.len(), 4000 - 441 * 9);
         assert_eq!(resample_to_16k(&drained44, 44_100).len(), 160 * 9);
+    }
+
+    #[test]
+    fn lanczos3_resampler_preserves_high_frequency_consonants() {
+        // 5 kHz tone at 48 kHz downsampled to 16 kHz must retain clear energy (unlike heavy box-blurring).
+        let input: Vec<f32> = (0..4800)
+            .map(|i| (2.0 * std::f32::consts::PI * 5000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let out = resample_to_16k(&input, 48_000);
+        assert_eq!(out.len(), 1600);
+        assert!(rms(&out) > 0.65);
     }
 }

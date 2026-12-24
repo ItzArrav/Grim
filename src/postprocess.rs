@@ -99,11 +99,49 @@ pub fn clean(raw: &str, text_cfg: &TextConfig) -> String {
         text = expand_snippets(&text, &text_cfg.snippets);
     }
     for (from, to) in &text_cfg.replacements {
-        if !from.is_empty() {
-            text = text.replace(from.as_str(), to.as_str());
+        let f = from.trim();
+        if !f.is_empty() {
+            text = replace_case_insensitive(&text, f, to);
         }
     }
     text.trim().to_string()
+}
+
+fn replace_case_insensitive(text: &str, from: &str, to: &str) -> String {
+    if !from.is_ascii() {
+        return text.replace(from, to);
+    }
+    let hay = text.as_bytes();
+    let needle = from.as_bytes();
+    let n = needle.len();
+    if n == 0 || hay.len() < n {
+        return text.to_string();
+    }
+    let starts_word = needle[0].is_ascii_alphanumeric();
+    let ends_word = needle[n - 1].is_ascii_alphanumeric();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i + n <= hay.len() {
+        let matches = text.is_char_boundary(i)
+            && text.is_char_boundary(i + n)
+            && hay[i..i + n].eq_ignore_ascii_case(needle)
+            && (!starts_word || i == 0 || !is_word(hay[i - 1]))
+            && (!ends_word || i + n == hay.len() || !is_word(hay[i + n]));
+        if matches {
+            out.push_str(to);
+            i += n;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if i < text.len() {
+        out.push_str(&text[i..]);
+    }
+    out
 }
 
 // ------------------------------ filler words ------------------------------
@@ -1648,6 +1686,15 @@ mod tests {
     #[test]
     fn applies_replacements() {
         assert_eq!(clean("i use grin daily", &cfg(&[("grin", "Grim")])), "i use Grim daily");
+        assert_eq!(
+            clean(
+                "Technical rule said hello.",
+                &cfg(&[("technical rule", "Technical Guruji")])
+            ),
+            "Technical Guruji said hello."
+        );
+        // Word boundaries prevent matching "grin" inside "grinning".
+        assert_eq!(clean("keep grinning", &cfg(&[("grin", "Grim")])), "keep grinning");
     }
 
     #[test]
