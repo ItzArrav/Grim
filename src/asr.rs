@@ -20,18 +20,7 @@ use windows_sys::Win32::System::Threading::{
 
 /// whisper.cpp logs every model detail to stderr by default; a dictation app should stay quiet.
 fn quiet_whisper_logs() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        unsafe extern "C" fn noop(
-            _level: u32,
-            _text: *const std::os::raw::c_char,
-            _user_data: *mut std::ffi::c_void,
-        ) {
-        }
-        // SAFETY: `noop` never panics, never unwinds and ignores its arguments.
-        unsafe { whisper_rs::set_log_callback(Some(noop), std::ptr::null_mut()) };
-    });
+    whisper_rs::install_logging_hooks();
 }
 
 #[derive(Debug, Clone, PartialEq)]
