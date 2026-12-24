@@ -23,6 +23,7 @@ The binary is committed at [dist/grim.exe](dist/grim.exe), so the link always se
 - **Meeting Notetaker (Mic + WASAPI system audio loopback)**: capture live meetings with microphone + system audio loopback straight to timestamped Markdown under `notes/meeting-YYYY-MM-DD-HHMM.md` from the tray or dashboard.
 - **Optional Cloud engine & AI text polish (off by default)**: any OpenAI-compatible transcription (`/audio/transcriptions`) or chat (`/chat/completions`, Groq by default) endpoint for spoken rewrites (`"rewrite formally..."`, `"make this a bullet list..."`) and automatic meeting summaries — zero extra local RAM.
 - **Windows startup**: toggle **Launch at Windows login** (`HKCU\...\Run\Grim`) to start silently in the background tray without opening a window.
+- **Floating ambient pill & sound cues**: click-through Win32 layered bottom pill (`WS_EX_NOACTIVATE`) with live reactive waveform bars, soft edge aura, and gentle start/stop audio chimes (0% CPU and hidden when idle; toggleable in Settings).
 - **Tray mic indication & single instance**: orange dot while listening, blue while transcribing/counting down, plus on-demand native `egui`/`eframe` dashboard (`Dictation`, `History`, `Models`, `Settings`).
 
 ## Quick start
@@ -81,6 +82,7 @@ resolve against the config file's folder.
 
 ```toml
 autostart = false          # launch silently in tray on Windows sign-in (HKCU\...\Run\Grim)
+overlay = true             # floating bottom waveform pill + soft edge aura while listening
 
 [hotkey]
 trigger = "copilot"        # copilot | right_ctrl | capslock | f13..f24 | pause | any combo e.g. "ctrl+alt+space"
@@ -111,6 +113,7 @@ restore_clipboard = true
 device = ""                # substring of mic name; empty = system default (see --list-devices)
 max_seconds = 120
 wav_dir = ""               # e.g. "clips" to dump every recording as 16 kHz WAV
+sound_cue = true           # subtle soft chime when dictation starts and stops
 
 [text]
 initial_prompt = ""        # leave empty for auto language (see Hindi notes)

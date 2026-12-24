@@ -27,6 +27,8 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 whisper-rs = "0.16"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
     "Win32_Security",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",

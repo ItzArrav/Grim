@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub autostart: bool,
+    /// Show the compact floating bottom pill + ambient edge glow while listening/transcribing.
+    pub overlay: bool,
     pub hotkey: HotkeyConfig,
     pub model: ModelConfig,
     pub cloud: CloudConfig,
@@ -18,6 +20,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             autostart: false,
+            overlay: true,
             hotkey: HotkeyConfig::default(),
             model: ModelConfig::default(),
             cloud: CloudConfig::default(),
@@ -161,6 +164,8 @@ pub struct AudioConfig {
     pub max_seconds: u32,
     /// If set, every recording is also written here as a 16 kHz WAV (for benchmarks / regression clips).
     pub wav_dir: String,
+    /// Play a subtle soft chime when dictation starts and stops.
+    pub sound_cue: bool,
 }
 
 impl Default for AudioConfig {
@@ -169,6 +174,7 @@ impl Default for AudioConfig {
             device: String::new(),
             max_seconds: 120,
             wav_dir: String::new(),
+            sound_cue: true,
         }
     }
 }
@@ -309,6 +315,8 @@ mod tests {
         assert!(!back.text.ai_polish);
         assert_eq!(back.cloud.chat_model, "llama-3.3-70b-versatile");
         assert!(!back.autostart);
+        assert!(back.overlay);
+        assert!(back.audio.sound_cue);
     }
 
     #[test]

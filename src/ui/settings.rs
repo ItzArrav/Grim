@@ -18,6 +18,9 @@ const UNLOAD_SUB: &str =
 const AI_POLISH_SUB: &str =
     "Optional cloud chat pass for grammar, rewrite commands, and meeting summaries (off by default).";
 const AUTOSTART_SUB: &str = "Start Grim silently in the tray when you sign in to Windows.";
+const OVERLAY_SUB: &str =
+    "Show the compact bottom waveform pill and ambient glow while recording.";
+const SOUND_CUE_SUB: &str = "Play a subtle soft chime when dictation starts and stops.";
 const WAV_SUB: &str = "Save every recording to clips/ for regression tests.";
 const RESTORE_SUB: &str = "Puts your previous clipboard text back ~200 ms after pasting.";
 
@@ -70,6 +73,8 @@ struct Metrics {
     ai_row_h: f32,
     card_model_h: f32,
     device_row_h: f32,
+    overlay_row_h: f32,
+    cue_row_h: f32,
     wav_row_h: f32,
     card_audio_h: f32,
     right_total: f32,
@@ -170,8 +175,23 @@ impl DashboardApp {
             + 16.0;
 
         let device_row_h = 52.0;
-        let wav_row_h = 9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(WAV_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
-        let card_audio_h = 18.0 + 36.0 + 14.0 + device_row_h + 21.0 + wav_row_h + 16.0;
+        let overlay_row_h =
+            9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(OVERLAY_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
+        let cue_row_h =
+            9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(SOUND_CUE_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
+        let wav_row_h =
+            9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(WAV_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
+        let card_audio_h = 18.0
+            + 36.0
+            + 14.0
+            + device_row_h
+            + 21.0
+            + overlay_row_h
+            + 21.0
+            + cue_row_h
+            + 21.0
+            + wav_row_h
+            + 16.0;
 
         let right_total = card_model_h + 14.0 + card_audio_h;
         Metrics {
@@ -191,6 +211,8 @@ impl DashboardApp {
             ai_row_h,
             card_model_h,
             device_row_h,
+            overlay_row_h,
+            cue_row_h,
             wav_row_h,
             card_audio_h,
             right_total,
@@ -942,35 +964,65 @@ impl DashboardApp {
             Stroke::new(1.0, LINE_SOFT),
         );
         y += 11.0;
-        // dump wav clips
-        let row = Rect::from_min_size(Pos2::new(rxi, y), Vec2::new(ir, m.wav_row_h));
-        let rid = Id::unique("opt_wav");
-        let resp = ui.interact(row, rid, Sense::click());
-        if resp.hovered() {
-            p.rect_filled(row, 10, ROW_HOVER);
+        if draw_toggle_row(
+            ui,
+            &ctx,
+            &p,
+            rxi,
+            y,
+            ir,
+            m.overlay_row_h,
+            "opt_overlay",
+            "Floating pill & glow",
+            OVERLAY_SUB,
+            self.draft.overlay,
+        ) {
+            self.draft.overlay = !self.draft.overlay;
+            self.draft_dirty = true;
         }
+        y += m.overlay_row_h + 10.0;
+        p.line_segment(
+            [Pos2::new(rxi, y + 0.5), Pos2::new(rxi + ir, y + 0.5)],
+            Stroke::new(1.0, LINE_SOFT),
+        );
+        y += 11.0;
+        if draw_toggle_row(
+            ui,
+            &ctx,
+            &p,
+            rxi,
+            y,
+            ir,
+            m.cue_row_h,
+            "opt_sound_cue",
+            "Start / stop chime",
+            SOUND_CUE_SUB,
+            self.draft.audio.sound_cue,
+        ) {
+            self.draft.audio.sound_cue = !self.draft.audio.sound_cue;
+            self.draft_dirty = true;
+        }
+        y += m.cue_row_h + 10.0;
+        p.line_segment(
+            [Pos2::new(rxi, y + 0.5), Pos2::new(rxi + ir, y + 0.5)],
+            Stroke::new(1.0, LINE_SOFT),
+        );
+        y += 11.0;
+        // dump wav clips
         let wav_on = !self.draft.audio.wav_dir.trim().is_empty();
-        tracked(
+        if draw_toggle_row(
+            ui,
+            &ctx,
             &p,
-            Pos2::new(row.left() + 2.0, row.top() + 9.0),
-            Align2::LEFT_TOP,
+            rxi,
+            y,
+            ir,
+            m.wav_row_h,
+            "opt_wav",
             "Dump WAV clips",
-            f_med(13.0),
-            INK,
-            -0.08,
-        );
-        let sg = layout_paragraph(
-            &p,
-            ir - 48.0,
-            Align::Min,
-            Some(16.5),
-            -0.02,
-            &[(WAV_SUB, f_reg(11.5), INK_3)],
-        );
-        paint_galley(&p, Pos2::new(row.left() + 2.0, row.top() + 27.0), sg);
-        let trect = Rect::from_center_size(Pos2::new(row.right() - 2.0 - 17.0, row.center().y), Vec2::new(34.0, 20.0));
-        paint_toggle(&ctx, &p, trect, wav_on, rid.with("tog"));
-        if clickable(resp, true).clicked() {
+            WAV_SUB,
+            wav_on,
+        ) {
             if wav_on {
                 self.draft.audio.wav_dir.clear();
             } else {
@@ -979,6 +1031,52 @@ impl DashboardApp {
             self.draft_dirty = true;
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_toggle_row(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    p: &Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    id: &str,
+    title: &str,
+    sub: &str,
+    on: bool,
+) -> bool {
+    let row = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+    let rid = Id::unique(id);
+    let resp = ui.interact(row, rid, Sense::click());
+    if resp.hovered() {
+        p.rect_filled(row, 10, ROW_HOVER);
+    }
+    tracked(
+        p,
+        Pos2::new(row.left() + 2.0, row.top() + 9.0),
+        Align2::LEFT_TOP,
+        title,
+        f_med(13.0),
+        INK,
+        -0.08,
+    );
+    let sg = layout_paragraph(
+        p,
+        w - 48.0,
+        Align::Min,
+        Some(16.5),
+        -0.02,
+        &[(sub, f_reg(11.5), INK_3)],
+    );
+    paint_galley(p, Pos2::new(row.left() + 2.0, row.top() + 27.0), sg);
+    let trect = Rect::from_center_size(
+        Pos2::new(row.right() - 2.0 - 17.0, row.center().y),
+        Vec2::new(34.0, 20.0),
+    );
+    paint_toggle(ctx, p, trect, on, rid.with("tog"));
+    clickable(resp, true).clicked()
 }
 
 fn draw_pair_editor(

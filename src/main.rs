@@ -26,6 +26,7 @@ mod hotkey;
 mod icon;
 mod inject;
 mod notes;
+mod overlay;
 mod postprocess;
 mod state;
 mod tray;
@@ -222,7 +223,9 @@ fn run() -> Result<()> {
     println!("  tray icon is active; --ui opens the dashboard, Ctrl+C quits");
     println!();
 
-    // 1) Global hotkey hook thread.
+    // 1) Global hotkey hook thread + floating bottom overlay thread.
+    let overlay_tx = overlay::spawn(shared.clone());
+    shared.set_overlay_wake(overlay_tx);
     let (hk_tx, hk_rx) = channel::unbounded::<HotkeyEvent>();
     hotkey::spawn(trigger, hk_tx).context("installing keyboard hook")?;
 
@@ -531,6 +534,7 @@ impl Core {
                     wav_chunks: Vec::new(),
                     is_meeting: false,
                 });
+                overlay::play_cue(true, self.cfg.audio.sound_cue);
                 self.refresh_phase();
             }
             Err(e) => {
@@ -599,6 +603,7 @@ impl Core {
                     NoticeKind::Info,
                     format!("Meeting notes started ({rel}{suffix})"),
                 );
+                overlay::play_cue(true, self.cfg.audio.sound_cue);
                 self.refresh_phase();
             }
             Err(e) => {
@@ -614,6 +619,7 @@ impl Core {
             return;
         };
         let (_mono, rate) = act.recorder.stop();
+        overlay::play_cue(false, self.cfg.audio.sound_cue);
         let audio16k = audio::resample_to_16k(&_mono, rate);
         let tail_silent =
             audio16k.len() < (audio::TARGET_RATE as usize / 3) || audio::rms(&audio16k) < 0.0008;
@@ -726,6 +732,7 @@ impl Core {
         };
         let captured_secs = act.recorder.total_secs();
         let (mono, rate) = act.recorder.stop();
+        overlay::play_cue(false, self.cfg.audio.sound_cue);
         let elapsed_secs = act.started_at.elapsed().as_secs_f32();
         let recorded_for = elapsed_secs.max(captured_secs);
 

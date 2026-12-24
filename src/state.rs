@@ -284,6 +284,8 @@ pub struct Shared {
     pub tray_tip: Mutex<String>,
     /// 0 = idle, 1 = listening (mic on), 2 = transcribing. Drives the tray icon badge.
     pub tray_status: AtomicU32,
+    /// Wake channel for the layered bottom pill overlay thread.
+    pub overlay_tx: Mutex<Option<Sender<()>>>,
 }
 
 impl Shared {
@@ -313,6 +315,7 @@ impl Shared {
             tray_tid: AtomicU32::new(0),
             tray_tip: Mutex::new(String::new()),
             tray_status: AtomicU32::new(0),
+            overlay_tx: Mutex::new(None),
         })
     }
 
@@ -337,9 +340,16 @@ impl Shared {
             .unwrap_or(false)
     }
 
+    pub fn set_overlay_wake(&self, tx: Sender<()>) {
+        *lock(&self.overlay_tx) = Some(tx);
+    }
+
     pub fn notify(&self) {
         if let Some(ctx) = lock(&self.ui_ctx).as_ref() {
             ctx.request_repaint();
+        }
+        if let Some(tx) = lock(&self.overlay_tx).as_ref() {
+            let _ = tx.try_send(());
         }
     }
 
