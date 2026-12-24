@@ -634,9 +634,35 @@ pub fn default_input_device_name() -> Option<String> {
     cpal::default_host().default_input_device().and_then(|d| d.name().ok())
 }
 
-/// Reads a WAV file (any rate / channel count, 16-bit or 32-bit PCM / 32-bit float) as 16 kHz mono f32.
-/// Used by `grim --file <wav>` to test the engine without a microphone and to replay benchmark clips.
+/// Decodes an audio/video file (`.wav`, `.mp3`, `.m4a`, `.mp4`, `.ogg`, `.flac`, `.aac`, `.mkv`,
+/// `.webm`) into 16 kHz mono f32 via native `hound` / `symphonia` (with `ffmpeg` fallback).
 pub fn load_wav_as_16k_mono(path: &std::path::Path) -> Result<Vec<f32>> {
+    let is_wav = path
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("wav"))
+        .unwrap_or(false);
+    if is_wav {
+        if let Ok(samples) = load_wav_hound(path) {
+            return Ok(samples);
+        }
+    }
+    if let Ok(samples) = load_via_symphonia(path) {
+        return Ok(samples);
+    }
+    if let Ok(samples) = load_via_ffmpeg(path) {
+        return Ok(samples);
+    }
+    if is_wav {
+        load_wav_hound(path)
+    } else {
+        bail!(
+            "unsupported audio/video file {} (native: wav/mp3/m4a/mp4/aac/ogg/flac/mkv; install ffmpeg on PATH for webm/opus)",
+            path.display()
+        )
+    }
+}
+
+fn load_wav_hound(path: &std::path::Path) -> Result<Vec<f32>> {
     let mut reader = hound::WavReader::open(path).with_context(|| format!("opening {}", path.display()))?;
     let spec = reader.spec();
     let channels = spec.channels.max(1) as usize;
@@ -657,6 +683,93 @@ pub fn load_wav_as_16k_mono(path: &std::path::Path) -> Result<Vec<f32>> {
         .map(|frame| frame.iter().sum::<f32>() / channels as f32)
         .collect();
     Ok(resample_to_16k(&mono, spec.sample_rate))
+}
+
+fn load_via_symphonia(path: &std::path::Path) -> Result<Vec<f32>> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::DecoderOptions;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .context("probing media format")?;
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| anyhow::anyhow!("no audio track found"))?;
+    let track_id = track.id;
+    let codec_params = track.codec_params.clone();
+    let mut sample_rate = codec_params.sample_rate.unwrap_or(TARGET_RATE);
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions::default())
+        .context("unsupported audio codec")?;
+
+    let mut mono = Vec::new();
+    let mut sbuf: Option<SampleBuffer<f32>> = None;
+    let mut sbuf_spec = None;
+
+    while let Ok(packet) = format.next_packet() {
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let spec = *decoded.spec();
+                sample_rate = spec.rate;
+                let ch = spec.channels.count().max(1);
+                let cap = decoded.capacity() as u64;
+                if sbuf.as_ref().map(|b| b.capacity() < cap as usize).unwrap_or(true)
+                    || sbuf_spec != Some(spec)
+                {
+                    sbuf = Some(SampleBuffer::<f32>::new(cap, spec));
+                    sbuf_spec = Some(spec);
+                }
+                if let Some(buf) = sbuf.as_mut() {
+                    buf.copy_interleaved_ref(decoded);
+                    for frame in buf.samples().chunks_exact(ch) {
+                        mono.push(frame.iter().sum::<f32>() / ch as f32);
+                    }
+                }
+            }
+            Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    if mono.is_empty() {
+        bail!("no audio samples decoded");
+    }
+    Ok(resample_to_16k(&mono, sample_rate))
+}
+
+fn load_via_ffmpeg(path: &std::path::Path) -> Result<Vec<f32>> {
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-ac", "1", "-ar", "16000", "-f", "f32le", "-"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().context("spawning ffmpeg")?;
+    if !out.status.success() || out.stdout.len() < 4 {
+        bail!("ffmpeg failed to decode audio");
+    }
+    let samples: Vec<f32> = out
+        .stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    Ok(samples)
 }
 
 /// Root-mean-square level, used to skip silent clips before spending CPU on whisper.

@@ -43,7 +43,7 @@ pub struct ServerConfig {
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        Self { port: 0 }
+        Self { port: 7865 }
     }
 }
 
@@ -361,7 +361,7 @@ mod tests {
         assert!(back.text.styles.is_empty());
         assert!(!back.text.hinglish_latin);
         assert_eq!(back.hotkey.paste_last, "ctrl+alt+v");
-        assert_eq!(back.server.port, 0);
+        assert_eq!(back.server.port, 7865);
     }
 
     #[test]

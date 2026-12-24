@@ -49,26 +49,25 @@ pub fn fmt_mmss(secs: u64) -> String {
 }
 
 impl MeetingNote {
-    pub fn create(config_path: &Path) -> Result<Self> {
-        let base = config_path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let notes_dir = base.join("notes");
-        fs::create_dir_all(&notes_dir)
-            .with_context(|| format!("creating {}", notes_dir.display()))?;
+    pub fn create(config_path: &Path, platform: Option<&str>) -> Result<Self> {
+        let dir = notes_dir(config_path);
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
 
         let (y, m, d, hh, mm) = local_timestamp_parts();
         let mut filename = format!("meeting-{y:04}-{m:02}-{d:02}-{hh:02}{mm:02}.md");
-        let mut path = notes_dir.join(&filename);
+        let mut path = dir.join(&filename);
         let mut suffix = 2u32;
         while path.exists() {
             filename = format!("meeting-{y:04}-{m:02}-{d:02}-{hh:02}{mm:02}-{suffix}.md");
-            path = notes_dir.join(&filename);
+            path = dir.join(&filename);
             suffix += 1;
         }
 
-        let header = format!("# Meeting notes - {y:04}-{m:02}-{d:02} {hh:02}:{mm:02}\n\n");
+        let header = match platform.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => format!("# Meeting notes ({p}) - {y:04}-{m:02}-{d:02} {hh:02}:{mm:02}\n\n"),
+            None => format!("# Meeting notes - {y:04}-{m:02}-{d:02} {hh:02}:{mm:02}\n\n"),
+        };
         fs::write(&path, header).with_context(|| format!("writing {}", path.display()))?;
 
         Ok(Self {
@@ -135,5 +134,190 @@ impl MeetingNote {
             .with_context(|| format!("opening {}", path.display()))?;
         writeln!(file, "\n## AI Summary\n\n{trimmed}\n")?;
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NoteSummary {
+    pub filename: String,
+    pub title: String,
+    pub platform: Option<String>,
+    pub words: usize,
+    pub modified_unix: u64,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NoteHit {
+    pub filename: String,
+    pub title: String,
+    pub line_no: usize,
+    pub score: usize,
+    pub snippet: String,
+}
+
+pub fn notes_dir(config_path: &Path) -> PathBuf {
+    let base = config_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    base.join("notes")
+}
+
+fn parse_title_and_platform(content: &str, fallback_name: &str) -> (String, Option<String>) {
+    let first = content
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or(fallback_name)
+        .trim_start_matches('#')
+        .trim();
+    let platform = if let Some(rest) = first.strip_prefix("Meeting notes (") {
+        rest.split(')').next().map(|s| s.trim().to_string())
+    } else {
+        None
+    };
+    (first.to_string(), platform)
+}
+
+/// Lists saved meeting Markdown files in `notes/`, newest first.
+pub fn list_notes(config_path: &Path) -> Vec<NoteSummary> {
+    let dir = notes_dir(config_path);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file()
+            || !p
+                .extension()
+                .map(|e| e.eq_ignore_ascii_case("md"))
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        let filename = entry.file_name().to_string_lossy().into_owned();
+        let modified_unix = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let content = fs::read_to_string(&p).unwrap_or_default();
+        let (title, platform) = parse_title_and_platform(&content, &filename);
+        let words = content.split_whitespace().count();
+        out.push(NoteSummary {
+            filename,
+            title,
+            platform,
+            words,
+            modified_unix,
+            path: p,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.modified_unix
+            .cmp(&a.modified_unix)
+            .then_with(|| b.filename.cmp(&a.filename))
+    });
+    out
+}
+
+/// Keyword-scored search across `notes/*.md`, returning highest-scoring lines first.
+pub fn search_notes(config_path: &Path, query: &str, limit: usize) -> Vec<NoteHit> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for note in list_notes(config_path) {
+        let Ok(content) = fs::read_to_string(&note.path) else {
+            continue;
+        };
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let mut score = 0usize;
+            for tok in &tokens {
+                if lower.contains(tok.as_str()) {
+                    score += 1;
+                }
+            }
+            if score > 0 {
+                if lower.contains(&query.trim().to_ascii_lowercase()) {
+                    score += tokens.len();
+                }
+                hits.push(NoteHit {
+                    filename: note.filename.clone(),
+                    title: note.title.clone(),
+                    line_no: idx + 1,
+                    score,
+                    snippet: trimmed.to_string(),
+                });
+            }
+        }
+    }
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.line_no.cmp(&b.line_no)));
+    hits.truncate(limit.clamp(1, 200));
+    hits
+}
+
+/// Reads a single meeting Markdown note from `notes/`, with optional speaker filter ("You" / "Remote").
+pub fn read_note(config_path: &Path, filename: &str, speaker: Option<&str>) -> Result<String> {
+    let clean_name = filename.trim();
+    if clean_name.is_empty()
+        || clean_name.contains('/')
+        || clean_name.contains('\\')
+        || clean_name.contains("..")
+    {
+        anyhow::bail!("invalid meeting note filename '{filename}'");
+    }
+    let path = notes_dir(config_path).join(clean_name);
+    let content = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let Some(spk) = speaker.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(content);
+    };
+    let needle = format!("**{spk}:**").to_ascii_lowercase();
+    let lines: Vec<&str> = content
+        .lines()
+        .filter(|l| l.starts_with('#') || l.to_ascii_lowercase().contains(&needle))
+        .collect();
+    Ok(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_and_searches_meeting_notes() {
+        let dir = std::env::temp_dir().join(format!("grim-notes-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = dir.join("grim.toml");
+        let mut n = MeetingNote::create(&cfg, Some("Google Meet")).unwrap();
+        n.append_labeled_segment(12, Some("You"), "Deploy the Vulkan build today")
+            .unwrap();
+        n.append_labeled_segment(25, Some("Remote"), "Sounds good, push release tag")
+            .unwrap();
+
+        let listed = list_notes(&cfg);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].platform.as_deref(), Some("Google Meet"));
+
+        let hits = search_notes(&cfg, "vulkan release", 10);
+        assert_eq!(hits.len(), 2);
+
+        let only_you = read_note(&cfg, &listed[0].filename, Some("You")).unwrap();
+        assert!(only_you.contains("Vulkan build"));
+        assert!(!only_you.contains("push release tag"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

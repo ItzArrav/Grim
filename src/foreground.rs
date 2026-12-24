@@ -197,6 +197,85 @@ pub fn browser_site(title: &str) -> Option<&'static str> {
     None
 }
 
+/// Detects active video/voice meeting platforms from window app + title.
+///
+/// Matches dedicated meeting apps cleanly (`Zoom`, `Microsoft Teams`, `Webex`, `Chime`, `Skype`)
+/// and call/meeting-specific titles in browsers and chat apps (`Google Meet`, `Jitsi Meet`,
+/// `Whereby`, `BlueJeans`, `GoTo Meeting`, `Slack` Huddles, `Discord` / `WhatsApp` / `Telegram` calls)
+/// so regular chat windows do not false-trigger.
+pub fn detect_meeting_platform(app: &str, title: &str) -> Option<&'static str> {
+    let app_l = app.trim().to_ascii_lowercase();
+    let t = title.trim().to_ascii_lowercase();
+
+    if app_l.contains("zoom")
+        || t.contains("zoom meeting")
+        || t.contains("zoom workplace")
+        || t.contains("zoom.us")
+    {
+        return Some("Zoom");
+    }
+    if t.contains("meet.google.com")
+        || t.contains("google meet")
+        || (app_profile(app) == AppProfile::Browser && t.starts_with("meet - "))
+        || t.starts_with("meet - ")
+    {
+        return Some("Google Meet");
+    }
+    if app_l.contains("teams")
+        || t.contains("microsoft teams")
+        || t.contains("teams.microsoft.com")
+        || t.contains("teams.live.com")
+    {
+        return Some("Microsoft Teams");
+    }
+    if app_l.contains("webex") || t.contains("webex") {
+        return Some("Cisco Webex");
+    }
+    if t.contains("jitsi meet") || t.contains("meet.jit.si") {
+        return Some("Jitsi Meet");
+    }
+    if t.contains("whereby") {
+        return Some("Whereby");
+    }
+    if t.contains("bluejeans") {
+        return Some("BlueJeans");
+    }
+    if app_l.contains("gotomeeting") || t.contains("goto meeting") || t.contains("gotomeeting") {
+        return Some("GoTo Meeting");
+    }
+    if app_l.contains("chime") || t.contains("amazon chime") {
+        return Some("Amazon Chime");
+    }
+    if app_l == "skype" || t.contains("skype") {
+        return Some("Skype");
+    }
+    if t.contains("around.co") || app_l == "around" {
+        return Some("Around");
+    }
+    if app_l == "tuple" || t.starts_with("tuple") {
+        return Some("Tuple");
+    }
+    if (app_l.contains("slack") || t.contains("slack")) && t.contains("huddle") {
+        return Some("Slack Huddle");
+    }
+    if (app_l.contains("discord") || t.contains("discord"))
+        && (t.contains("voice") || t.contains("call") || t.contains("stage") || t.contains("huddle"))
+    {
+        return Some("Discord Call");
+    }
+    if (app_l.contains("whatsapp") || t.contains("whatsapp"))
+        && (t.contains("call") || t.contains("video"))
+    {
+        return Some("WhatsApp Call");
+    }
+    if (app_l.contains("telegram") || app_l.contains("ayugram") || t.contains("telegram"))
+        && (t.contains("call") || t.contains("voice chat") || t.contains("video chat"))
+    {
+        return Some("Telegram Call");
+    }
+    None
+}
+
 /// Restores keyboard focus to `hwnd` before pasting from Paste Last.
 pub fn focus_hwnd(hwnd: isize) {
     if hwnd == 0 {
@@ -347,6 +426,10 @@ fn friendly(stem: &str) -> String {
         "outlook" | "thunderbird" => "Outlook".into(),
         "slack" => "Slack".into(),
         "discord" | "vesktop" => "Discord".into(),
+        "zoom" => "Zoom".into(),
+        "ms-teams" | "teams" | "teams-for-linux" => "Microsoft Teams".into(),
+        "webex" | "ciscojabber" => "Webex".into(),
+        "skype" | "skypeforlinux" => "Skype".into(),
         "telegram" | "telegram-deskto" => "Telegram".into(),
         "ayugram" | "ayugram-desktop" => "AyuGram".into(),
         "whatsapp" => "WhatsApp".into(),
@@ -360,5 +443,42 @@ fn friendly(stem: &str) -> String {
             }
             s
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_major_meeting_platforms() {
+        assert_eq!(
+            detect_meeting_platform("Chrome", "Meet - abc-defg-hij - Google Chrome"),
+            Some("Google Meet")
+        );
+        assert_eq!(
+            detect_meeting_platform("Zoom", "Zoom Meeting"),
+            Some("Zoom")
+        );
+        assert_eq!(
+            detect_meeting_platform("Microsoft Teams", "Daily Standup | Microsoft Teams"),
+            Some("Microsoft Teams")
+        );
+        assert_eq!(
+            detect_meeting_platform("Slack", "engineering - Huddle | Slack"),
+            Some("Slack Huddle")
+        );
+        assert_eq!(
+            detect_meeting_platform("Discord", "General Voice Channel - Discord"),
+            Some("Discord Call")
+        );
+        assert_eq!(
+            detect_meeting_platform("Discord", "#general - Discord"),
+            None
+        );
+        assert_eq!(
+            detect_meeting_platform("Chrome", "Jitsi Meet - Weekly Sync"),
+            Some("Jitsi Meet")
+        );
     }
 }

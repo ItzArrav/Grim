@@ -25,6 +25,7 @@ mod history;
 mod hotkey;
 mod icon;
 mod inject;
+mod mcp;
 mod notes;
 mod overlay;
 mod postprocess;
@@ -105,6 +106,15 @@ fn run() -> Result<()> {
         if let Err(e) = autostart::sync(true, &config_path) {
             eprintln!("[grim] autostart sync failed: {e:#}");
         }
+    }
+    if cli.mcp {
+        return mcp::run_stdio(&config_path);
+    }
+    if let Some(cmd) = cli.control {
+        let api_port = cli
+            .serve_port
+            .unwrap_or_else(|| if cfg.server.port > 0 { cfg.server.port } else { 7865 });
+        return run_cli_control(cmd, api_port);
     }
     let model_path = cfg.model_path(&config_path);
 
@@ -278,6 +288,8 @@ fn run() -> Result<()> {
         sessions: HashMap::new(),
         meeting: None,
         scheduled_sends: Vec::new(),
+        last_call_notice: String::new(),
+        last_call_platform: None,
     };
     core.refresh_phase();
 
@@ -289,7 +301,7 @@ fn run() -> Result<()> {
         let mut tick = if core.should_poll_chunks() {
             Duration::from_millis(150)
         } else {
-            Duration::from_secs(86_400)
+            Duration::from_secs(3)
         };
         if let Some(d) = core.next_send_delay() {
             tick = tick.min(d).min(Duration::from_secs(1));
@@ -322,6 +334,7 @@ fn run() -> Result<()> {
             recv(channel::after(tick)) -> _ => {
                 core.poll_chunk();
                 core.flush_due_sends();
+                core.check_meeting_presence();
             }
         }
     }
@@ -345,6 +358,7 @@ struct ActiveSession {
     app: String,
     hwnd: isize,
     site: Option<&'static str>,
+    meeting_platform: Option<&'static str>,
     prompt_override: Option<String>,
     model: String,
     total_audio_ms: u64,
@@ -366,6 +380,7 @@ struct PendingSession {
     app: String,
     hwnd: isize,
     site: Option<&'static str>,
+    meeting_platform: Option<&'static str>,
     model: String,
     total_audio_ms: u64,
     stop_at: Option<Instant>,
@@ -400,6 +415,8 @@ struct Core {
     sessions: HashMap<u64, PendingSession>,
     meeting: Option<ActiveMeeting>,
     scheduled_sends: Vec<ScheduledSend>,
+    last_call_notice: String,
+    last_call_platform: Option<(&'static str, Instant)>,
 }
 
 fn combined_initial_prompt(text: &config::TextConfig) -> String {
@@ -609,6 +626,10 @@ impl Core {
                 } else {
                     None
                 };
+                let meeting_platform = foreground::detect_meeting_platform(&app, &title);
+                if let Some(p) = meeting_platform {
+                    self.last_call_platform = Some((p, Instant::now()));
+                }
                 let config_dir = self
                     .config_path
                     .parent()
@@ -640,6 +661,7 @@ impl Core {
                     app,
                     hwnd,
                     site,
+                    meeting_platform,
                     prompt_override,
                     model,
                     total_audio_ms: 0,
@@ -657,10 +679,41 @@ impl Core {
         }
     }
 
-    fn toggle_meeting(&mut self) {
+    fn recent_call_platform(&self) -> Option<&'static str> {
+        let app = foreground::foreground_app();
+        let title = foreground::foreground_title();
+        if let Some(p) = foreground::detect_meeting_platform(&app, &title) {
+            return Some(p);
+        }
+        self.last_call_platform
+            .filter(|(_, seen)| seen.elapsed() < Duration::from_secs(600))
+            .map(|(p, _)| p)
+    }
+
+    fn check_meeting_presence(&mut self) {
+        if self.active.is_some() || foreground::foreground_is_self() {
+            return;
+        }
+        let app = foreground::foreground_app();
+        let title = foreground::foreground_title();
+        if let Some(plat) = foreground::detect_meeting_platform(&app, &title) {
+            self.last_call_platform = Some((plat, Instant::now()));
+            let key = format!("{plat}:{title}");
+            if self.last_call_notice != key {
+                self.last_call_notice = key;
+                self.shared.notice(
+                    NoticeKind::Info,
+                    format!("{plat} detected - click Copilot and say 'meeting is on' to record"),
+                );
+            }
+        }
+    }
+
+    fn start_meeting(&mut self, platform: Option<&'static str>) {
         if let Some(act) = &self.active {
             if act.is_meeting {
-                self.stop_meeting();
+                self.shared
+                    .notice(NoticeKind::Info, "Meeting notes are already recording");
             } else {
                 self.shared
                     .notice(NoticeKind::Info, "Stop current dictation before starting meeting notes");
@@ -672,7 +725,8 @@ impl Core {
                 .notice(NoticeKind::Info, "Still saving previous meeting note");
             return;
         }
-        let note = match notes::MeetingNote::create(&self.config_path) {
+        let plat = platform.or_else(|| self.recent_call_platform());
+        let note = match notes::MeetingNote::create(&self.config_path, plat) {
             Ok(n) => n,
             Err(e) => {
                 self.shared
@@ -702,20 +756,26 @@ impl Core {
                     recorder,
                     started_at: Instant::now(),
                     next_seq: 0,
-                    app: "Meeting Notes".into(),
+                    app: plat.unwrap_or("Meeting Notes").into(),
                     hwnd: 0,
                     site: None,
+                    meeting_platform: plat,
                     prompt_override: None,
                     model,
                     total_audio_ms: 0,
                     wav_chunks: Vec::new(),
                     is_meeting: true,
                 });
-                let suffix = if loopback_on { " + system audio" } else { "" };
+                let suffix = match (plat, loopback_on) {
+                    (Some(p), true) => format!(" ({p} + system audio)"),
+                    (Some(p), false) => format!(" ({p})"),
+                    (None, true) => " (Mic + system audio)".to_string(),
+                    (None, false) => String::new(),
+                };
                 println!("\u{2026} meeting notes started{suffix} -> {rel}");
                 self.shared.notice(
-                    NoticeKind::Info,
-                    format!("Meeting notes started ({rel}{suffix})"),
+                    NoticeKind::Success,
+                    format!("Recording meeting{suffix} -> {rel} (tap Copilot or tray to stop)"),
                 );
                 overlay::play_cue(true, self.cfg.audio.sound_cue);
                 self.refresh_phase();
@@ -725,6 +785,14 @@ impl Core {
                 self.shared
                     .notice(NoticeKind::Error, format!("Microphone error: {e:#}"));
             }
+        }
+    }
+
+    fn toggle_meeting(&mut self) {
+        if self.active.as_ref().map(|a| a.is_meeting).unwrap_or(false) {
+            self.stop_meeting();
+        } else {
+            self.start_meeting(None);
         }
     }
 
@@ -834,12 +902,14 @@ impl Core {
         app: &str,
         hwnd: isize,
         site: Option<&'static str>,
+        meeting_platform: Option<&'static str>,
         model: &str,
     ) -> &mut PendingSession {
         self.sessions.entry(id).or_insert_with(|| PendingSession {
             app: app.to_string(),
             hwnd,
             site,
+            meeting_platform,
             model: model.to_string(),
             total_audio_ms: 0,
             stop_at: None,
@@ -952,6 +1022,7 @@ impl Core {
         let app = act.app.clone();
         let hwnd = act.hwnd;
         let site = act.site;
+        let meeting_platform = act.meeting_platform;
         let prompt_override = act.prompt_override.clone();
         let model = act.model.clone();
         let secs = audio16k.len() as f32 / audio::TARGET_RATE as f32;
@@ -967,7 +1038,8 @@ impl Core {
                 act.next_seq += 1;
                 act.total_audio_ms += audio_ms;
                 let total_audio_ms = act.total_audio_ms;
-                let pend = self.ensure_pending_session(id, &app, hwnd, site, &model);
+                let pend =
+                    self.ensure_pending_session(id, &app, hwnd, site, meeting_platform, &model);
                 pend.total_audio_ms = total_audio_ms;
             }
             Err(channel::TrySendError::Full(_)) => {
@@ -1075,7 +1147,7 @@ impl Core {
 
         let id = act.id;
         let hwnd_now = foreground::foreground_hwnd();
-        let (app, hwnd, site) = if hwnd_now != 0 {
+        let (app, hwnd, site, meeting_platform) = if hwnd_now != 0 {
             let app_now = foreground::foreground_app();
             let title_now = foreground::foreground_title();
             let site_now = if foreground::app_profile(&app_now) == foreground::AppProfile::Browser {
@@ -1083,9 +1155,11 @@ impl Core {
             } else {
                 None
             };
-            (app_now, hwnd_now, site_now)
+            let plat_now = foreground::detect_meeting_platform(&app_now, &title_now)
+                .or(act.meeting_platform);
+            (app_now, hwnd_now, site_now, plat_now)
         } else {
-            (act.app, act.hwnd, act.site)
+            (act.app, act.hwnd, act.site, act.meeting_platform)
         };
         let prompt_override = act.prompt_override;
         let model = act.model;
@@ -1098,20 +1172,30 @@ impl Core {
             prompt_override,
         }) {
             Ok(()) => {
-                let pend = self.ensure_pending_session(id, &app, hwnd, site, &model);
+                let pend =
+                    self.ensure_pending_session(id, &app, hwnd, site, meeting_platform, &model);
                 pend.app = app;
                 pend.hwnd = hwnd;
                 pend.site = site;
+                pend.meeting_platform = meeting_platform;
                 pend.total_audio_ms = total_audio_ms;
                 pend.stop_at = Some(Instant::now());
                 pend.final_seq = Some(seq);
             }
             Err(channel::TrySendError::Full(_)) => {
                 if act.next_seq > 0 {
-                    let pend = self.ensure_pending_session(id, &app, hwnd, site, &model);
+                    let pend = self.ensure_pending_session(
+                        id,
+                        &app,
+                        hwnd,
+                        site,
+                        meeting_platform,
+                        &model,
+                    );
                     pend.app = app;
                     pend.hwnd = hwnd;
                     pend.site = site;
+                    pend.meeting_platform = meeting_platform;
                     pend.stop_at = Some(Instant::now());
                     pend.final_seq = Some(act.next_seq - 1);
                 } else {
@@ -1154,7 +1238,14 @@ impl Core {
             }
             if act.next_seq > 0 {
                 let id = act.id;
-                let pend = self.ensure_pending_session(id, &act.app, act.hwnd, act.site, &act.model);
+                let pend = self.ensure_pending_session(
+                    id,
+                    &act.app,
+                    act.hwnd,
+                    act.site,
+                    act.meeting_platform,
+                    &act.model,
+                );
                 pend.cancelled = true;
                 pend.final_seq = Some(act.next_seq);
                 let _ = self.job_tx.try_send(asr::AsrJob {
@@ -1279,6 +1370,23 @@ impl Core {
                         action: postprocess::CommandAction::None,
                     }
                 };
+                match parsed.action {
+                    postprocess::CommandAction::StartMeeting => {
+                        self.start_meeting(pend.meeting_platform);
+                        self.refresh_phase();
+                        return;
+                    }
+                    postprocess::CommandAction::StopMeeting => {
+                        if self.active.as_ref().map(|a| a.is_meeting).unwrap_or(false) {
+                            self.stop_meeting();
+                        } else {
+                            self.shared.notice(NoticeKind::Info, "No active meeting recording");
+                        }
+                        self.refresh_phase();
+                        return;
+                    }
+                    _ => {}
+                }
                 let profile = foreground::app_profile(&pend.app);
                 let style_rule =
                     postprocess::find_style(&pend.app, pend.site, profile, &self.cfg.text.styles);
@@ -1481,6 +1589,8 @@ impl Core {
                                             ),
                                         }
                                     }
+                                    postprocess::CommandAction::StartMeeting
+                                    | postprocess::CommandAction::StopMeeting => {}
                                 }
                             }
                             Err(e) => {
@@ -1772,10 +1882,20 @@ fn signal_existing_show() {
 
 // --------------------------- CLI ---------------------------
 
+#[derive(Debug, Clone)]
+enum CliControl {
+    Status,
+    Toggle,
+    Meeting,
+    Cancel,
+    History(usize),
+    Notes(Option<String>),
+}
+
 #[derive(Debug, Default)]
 struct Cli {
     config: PathBuf,
-    /// Transcribe a WAV file once and exit (no hotkey / microphone needed).
+    /// Transcribe an audio/video file once and exit (no hotkey / microphone needed).
     file: Option<PathBuf>,
     /// Print input device names and exit.
     list_devices: bool,
@@ -1787,8 +1907,12 @@ struct Cli {
     export_icon: Option<PathBuf>,
     /// Open the dashboard right away.
     ui: bool,
-    /// Start the loopback HTTP JSON API on this port (`--serve [port]`).
+    /// Start or target the loopback HTTP JSON API on this port (`--serve [port]`).
     serve_port: Option<u16>,
+    /// Run as a stdio MCP server exposing meeting transcripts & history (`grim mcp`).
+    mcp: bool,
+    /// CLI remote-control action against the running background instance.
+    control: Option<CliControl>,
 }
 
 fn parse_args() -> Result<Cli> {
@@ -1805,9 +1929,9 @@ fn parse_args() -> Result<Cli> {
                 };
                 cli.config = PathBuf::from(p);
             }
-            "--file" | "-f" => {
+            "--file" | "-f" | "transcribe" => {
                 let Some(p) = args.next() else {
-                    anyhow::bail!("--file needs a WAV path");
+                    anyhow::bail!("{arg} needs an audio/video file path");
                 };
                 cli.file = Some(PathBuf::from(p));
             }
@@ -1831,14 +1955,45 @@ fn parse_args() -> Result<Cli> {
                 };
                 cli.serve_port = Some(port);
             }
+            "mcp" => cli.mcp = true,
+            "status" => cli.control = Some(CliControl::Status),
+            "toggle" | "dictation" => cli.control = Some(CliControl::Toggle),
+            "meeting" => cli.control = Some(CliControl::Meeting),
+            "cancel" => cli.control = Some(CliControl::Cancel),
+            "history" => {
+                let limit = match args.peek().and_then(|s| s.parse::<usize>().ok()) {
+                    Some(n) => {
+                        let _ = args.next();
+                        n
+                    }
+                    None => 10,
+                };
+                cli.control = Some(CliControl::History(limit));
+            }
+            "notes" => {
+                let query = if let Some(next) = args.peek() {
+                    if !next.starts_with('-') {
+                        Some(args.next().unwrap())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                cli.control = Some(CliControl::Notes(query));
+            }
             "--help" | "-h" => {
                 println!(
-                    "usage: grim [--config <grim.toml>] [--ui] [--serve [port]] [--list-devices] [--test-mic] [--file <clip.wav>] [--sniff-keys]"
+                    "usage: grim [--config <grim.toml>] [--ui] [--serve [port]] [--list-devices] [--test-mic] [--file|transcribe <media>] [--sniff-keys]"
                 );
                 println!("  (no flags)      run in the tray: hold/toggle the hotkey to dictate");
                 println!("  --ui            open the dashboard window");
-                println!("  --serve [port]  start local 127.0.0.1 HTTP API (default port 7865)");
-                println!("  --file <wav>    transcribe a WAV file once and print the text");
+                println!("  --serve [port]  set 127.0.0.1 HTTP API port (default 7865; 0 disables)");
+                println!("  transcribe <f>  transcribe WAV/MP3/M4A/MP4/OGG/FLAC/MKV/WEBM and print text");
+                println!("  --file <media>  same as `transcribe <media>`");
+                println!("  mcp             run stdio MCP server for meeting notes & dictation history");
+                println!("  status|toggle|meeting|cancel|history [n]|notes [q]");
+                println!("                  control or query the running Grim instance via HTTP API");
                 println!("  --list-devices  list microphone names");
                 println!("  --test-mic      record 4 s from the microphone and report levels");
                 println!("  --sniff-keys    print raw key events to diagnose the Copilot key");
@@ -1848,6 +2003,35 @@ fn parse_args() -> Result<Cli> {
         }
     }
     Ok(cli)
+}
+
+fn run_cli_control(cmd: CliControl, port: u16) -> Result<()> {
+    use std::io::{Read, Write};
+    if port == 0 {
+        anyhow::bail!("local HTTP server is disabled ([server] port = 0); pass --serve <port> or enable it in grim.toml");
+    }
+    let (method, path) = match &cmd {
+        CliControl::Status => ("GET", "/status".to_string()),
+        CliControl::Toggle => ("POST", "/toggle".to_string()),
+        CliControl::Meeting => ("POST", "/meeting".to_string()),
+        CliControl::Cancel => ("POST", "/cancel".to_string()),
+        CliControl::History(n) => ("GET", format!("/history?limit={n}")),
+        CliControl::Notes(Some(q)) => {
+            let encoded = q.replace(' ', "+");
+            ("GET", format!("/notes?q={encoded}"))
+        }
+        CliControl::Notes(None) => ("GET", "/notes".to_string()),
+    };
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).with_context(|| {
+        format!("cannot connect to Grim on 127.0.0.1:{port} (is Grim running?)")
+    })?;
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    stream.write_all(req.as_bytes())?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw)?;
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&raw);
+    println!("{body}");
+    Ok(())
 }
 
 /// `grim --test-mic`: records 4 s from the configured (or default) input device and reports
@@ -1963,6 +2147,7 @@ mod tests {
             app: "Notepad".into(),
             hwnd: 0,
             site: None,
+            meeting_platform: None,
             model: "large-v3-turbo-q5_0".into(),
             total_audio_ms: 25_000,
             stop_at: None,

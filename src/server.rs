@@ -99,6 +99,26 @@ fn handle_client(mut stream: TcpStream, shared: &Shared, app_tx: &Sender<AppComm
             let slice: Vec<_> = hist.entries.iter().take(limit).collect();
             ("200 OK", serde_json::to_string(&slice).unwrap_or_else(|_| "[]".into()))
         }
+        ("GET", "/notes") => {
+            let q = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("q="))
+                .map(|v| v.replace('+', " "))
+                .unwrap_or_default();
+            let file = query.split('&').find_map(|kv| kv.strip_prefix("file="));
+            if let Some(f) = file {
+                match crate::notes::read_note(&shared.config_path, f, None) {
+                    Ok(content) => ("200 OK", json!({ "filename": f, "content": content }).to_string()),
+                    Err(e) => ("404 Not Found", json!({ "error": format!("{e:#}") }).to_string()),
+                }
+            } else if !q.trim().is_empty() {
+                let hits = crate::notes::search_notes(&shared.config_path, &q, 30);
+                ("200 OK", serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into()))
+            } else {
+                let list = crate::notes::list_notes(&shared.config_path);
+                ("200 OK", serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()))
+            }
+        }
         ("POST", "/toggle") => {
             let _ = app_tx.send(AppCommand::Toggle);
             ("200 OK", json!({ "ok": true, "action": "toggle" }).to_string())

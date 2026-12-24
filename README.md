@@ -34,9 +34,10 @@ chmod +x scripts/install-linux.sh
   - **Mid-sentence self-corrections & formatting**: `"scratch that"`, `"wait no"`, `"actually no"`, `"or rather"`, `"no wait"` replace the preceding slip cleanly; `"new line"` / `"new paragraph"` insert breaks; `"first ... second ... third ..."`, `"number one ... number two ..."`, and `"bullet ... bullet ..."` format into multi-line lists.
   - **Spoken links & loop deduplication**: converts `"github dot com"` / `"https colon slash slash ..."` into clean URLs and collapses Whisper repetition loops or doubled tail clauses.
 - **Zero-LLM Browser & IDE Project Context**: detects web apps from browser window titles (`Gmail`, `GitHub`, `WhatsApp`, `YouTube`, `Slack`, `Notion`, etc.) so per-app styles match per-website, and reads recent filenames from your focused IDE workspace (`workspace_dirs`) to bias Whisper prompts accurately on code identifiers.
-- **Dual-Speaker Meeting Notetaker (`You` vs `Remote`)**: separates microphone and WASAPI / PipeWire loopback streams before transcription, writing `**You:**` and `**Remote:**` into `notes/meeting-YYYY-MM-DD-HHMM.md` with zero extra ML models.
+- **Dual-Speaker Meeting Notetaker (`You` vs `Remote`) + Voice Trigger + Auto-Detection**: click Copilot and say `"meeting is on"` (or `"start meeting"` / `"record meeting"`) to start hands-free recording with microphone + WASAPI / PipeWire loopback separation (`**You:**` and `**Remote:**` in `notes/meeting-YYYY-MM-DD-HHMM.md`). Grim detects Zoom, Google Meet, Microsoft Teams, Slack Huddles, Discord Voice, Cisco Webex, Jitsi, Skype, Whereby, BlueJeans, GoTo, and Chime automatically.
+- **Built-in MCP Server (`grim mcp`), Multi-Format Media Transcriber & CLI Control**: connect coding agents via `{ "command": "grim", "args": ["mcp"] }` for `list_meetings`, `search_transcripts`, `get_transcript`, and `search_history`; transcribe WAV/MP3/M4A/MP4/OGG/FLAC/MKV/WEBM via `grim transcribe <media>`; control the tray app via `grim status|toggle|meeting|cancel|history|notes`.
 - **Pure-Rust RNNoise denoiser (`audio.denoise = true`)**: suppresses laptop fan/room hiss cleanly via `nnnoiseless` before transcription, boosting Whisper mode clarity.
-- **Local HTTP API (`--serve [port]`) & Linux/Windows CI releases**: pass `--serve` (default `127.0.0.1:7865`) or set `[server] port` so agents/scripts can hit `/status`, `/history`, `/toggle`, `/meeting`, `/cancel`; tagged releases build `.deb`, `.rpm`, `.tar.gz`, and `grim.exe` via GitHub Actions.
+- **Local HTTP API (`127.0.0.1:7865`) & Linux/Windows CI releases**: `/status`, `/history`, `/notes?q=...`, `/toggle`, `/meeting`, `/cancel`; tagged releases build `.deb`, `.rpm`, `.tar.gz`, and `grim.exe` via GitHub Actions.
 - **Optional Cloud engine & AI text polish (off by default)**: any OpenAI-compatible transcription (`/audio/transcriptions`) or chat (`/chat/completions`, Groq by default) endpoint for spoken rewrites (`"rewrite formally..."`, `"make this a bullet list..."`) and automatic meeting summaries — zero extra local RAM.
 - **OS startup**: toggle **Launch at login** (`HKCU\...\Run\Grim` on Windows, `~/.config/autostart/grim.desktop` on Linux) to start silently in the background tray without opening a window.
 - **Floating ambient pill & sound cues**: click-through Win32 layered bottom pill (`WS_EX_NOACTIVATE`) with live reactive waveform bars, soft edge aura, and gentle start/stop audio chimes (0% CPU and hidden when idle; toggleable in Settings).
@@ -117,7 +118,7 @@ use_gpu = true             # use Vulkan GPU when built with `--features gpu` (fa
 beam_size = 5              # 5 protects accuracy and resists repetition loops
 
 [server]
-port = 0                   # set e.g. 7865 or run `grim --serve` for 127.0.0.1 HTTP API
+port = 7865                # loopback 127.0.0.1 HTTP API (0 disables; powers `grim status/toggle/meeting`)
 
 [cloud]                    # only used when engine = "cloud" or text.ai_polish = true
 url = "https://api.groq.com/openai/v1/audio/transcriptions"

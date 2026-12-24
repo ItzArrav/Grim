@@ -17,6 +17,8 @@ pub enum CommandAction {
     Copy,
     Cut,
     Paste,
+    StartMeeting,
+    StopMeeting,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1457,6 +1459,47 @@ pub fn parse_command(text: &str) -> ParsedCommand {
         };
     }
 
+    let trimmed_cmd = match core_refs.as_slice() {
+        ["hey", "grim", rest @ ..] | ["grim", rest @ ..] => rest,
+        other => other,
+    };
+    let meeting_action = match trimmed_cmd {
+        ["meeting", "is", "on"]
+        | ["the", "meeting", "is", "on"]
+        | ["meeting", "on"]
+        | ["meeting", "started"]
+        | ["start", "meeting"]
+        | ["start", "the", "meeting"]
+        | ["start", "a", "meeting"]
+        | ["start", "meeting", "notes"]
+        | ["start", "recording", "meeting"]
+        | ["start", "recording", "the", "meeting"]
+        | ["record", "meeting"]
+        | ["record", "the", "meeting"]
+        | ["record", "this", "meeting"]
+        | ["record", "meeting", "notes"]
+        | ["take", "meeting", "notes"] => Some(CommandAction::StartMeeting),
+        ["meeting", "is", "over"]
+        | ["the", "meeting", "is", "over"]
+        | ["meeting", "over"]
+        | ["meeting", "ended"]
+        | ["stop", "meeting"]
+        | ["stop", "the", "meeting"]
+        | ["stop", "meeting", "notes"]
+        | ["stop", "recording", "meeting"]
+        | ["end", "meeting"]
+        | ["end", "the", "meeting"]
+        | ["finish", "meeting"]
+        | ["save", "meeting", "notes"] => Some(CommandAction::StopMeeting),
+        _ => None,
+    };
+    if let Some(action) = meeting_action {
+        return ParsedCommand {
+            text: String::new(),
+            action,
+        };
+    }
+
     // 1) Delayed send: "... [send|enter|press enter|hit enter] [after|in]? <duration>"
     if let Some((mut cut_idx, dur)) = match_delayed_tail(&core_refs) {
         while let Some((prev_cut, prev_dur)) = match_delayed_tail(&core_refs[..cut_idx]) {
@@ -1943,5 +1986,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(site_matched, "formal email");
+    }
+
+    #[test]
+    fn parses_meeting_voice_triggers() {
+        let on1 = parse_command("Meeting is on.");
+        assert_eq!(on1.action, CommandAction::StartMeeting);
+        assert_eq!(on1.text, "");
+
+        let on2 = parse_command("Grim, start the meeting.");
+        assert_eq!(on2.action, CommandAction::StartMeeting);
+
+        let on3 = parse_command("Record this meeting");
+        assert_eq!(on3.action, CommandAction::StartMeeting);
+
+        let off = parse_command("Meeting is over.");
+        assert_eq!(off.action, CommandAction::StopMeeting);
     }
 }
