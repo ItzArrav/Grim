@@ -28,6 +28,7 @@ mod inject;
 mod notes;
 mod overlay;
 mod postprocess;
+mod server;
 mod state;
 mod tray;
 mod ui;
@@ -227,6 +228,10 @@ fn run() -> Result<()> {
         "  engine  : {}",
         match cfg.model.engine {
             config::Engine::Local => "local (whisper.cpp)".to_string(),
+            config::Engine::FastLocal if !cfg.model.fast_cmd.trim().is_empty() => {
+                format!("fast local ({})", cfg.model.fast_cmd.trim())
+            }
+            config::Engine::FastLocal => "fast local (greedy whisper)".to_string(),
             config::Engine::Cloud => format!("cloud ({})", cfg.cloud.model),
         }
     );
@@ -238,11 +243,21 @@ fn run() -> Result<()> {
     println!("  tray icon is active; --ui opens the dashboard, Ctrl+C quits");
     println!();
 
-    // 1) Global hotkey hook thread + floating bottom overlay thread.
+    // 1) Global hotkey hook thread + floating bottom overlay thread + optional local HTTP API.
     let overlay_tx = overlay::spawn(shared.clone());
     shared.set_overlay_wake(overlay_tx);
     let (hk_tx, hk_rx) = channel::unbounded::<HotkeyEvent>();
     hotkey::spawn(trigger, hk_tx).context("installing keyboard hook")?;
+    let paste_trigger = if cfg.hotkey.paste_last.trim().is_empty() {
+        None
+    } else {
+        Trigger::parse(&cfg.hotkey.paste_last).ok()
+    };
+    hotkey::set_paste_last(paste_trigger);
+    let api_port = cli.serve_port.unwrap_or(cfg.server.port);
+    if api_port > 0 {
+        server::spawn(api_port, shared.clone(), app_tx.clone());
+    }
 
     // 2) ASR worker thread (owns the model). Jobs are bounded so rapid clips can't grow memory;
     //    config updates go through a separate unbounded channel and apply between clips.
@@ -295,6 +310,7 @@ fn run() -> Result<()> {
                     AppCommand::Toggle => core.toggle(),
                     AppCommand::ToggleMeeting => core.toggle_meeting(),
                     AppCommand::Hotkey(ev) => core.on_hotkey(ev),
+                    AppCommand::PasteInto(target_hwnd, text) => core.paste_into(target_hwnd, &text),
                     AppCommand::Cancel => core.cancel(),
                     AppCommand::SaveConfig(new_cfg) => core.apply_config(*new_cfg),
                     AppCommand::Quit => {
@@ -328,6 +344,8 @@ struct ActiveSession {
     next_seq: usize,
     app: String,
     hwnd: isize,
+    site: Option<&'static str>,
+    prompt_override: Option<String>,
     model: String,
     total_audio_ms: u64,
     wav_chunks: Vec<Vec<f32>>,
@@ -347,6 +365,7 @@ struct ActiveMeeting {
 struct PendingSession {
     app: String,
     hwnd: isize,
+    site: Option<&'static str>,
     model: String,
     total_audio_ms: u64,
     stop_at: Option<Instant>,
@@ -419,6 +438,7 @@ fn worker_config(cfg: &Config, model_path: &Path) -> asr::WorkerConfig {
         use_gpu: cfg.model.use_gpu,
         beam_size: cfg.model.beam_size,
         unload_after_minutes: cfg.model.unload_after_minutes,
+        fast_cmd: cfg.model.fast_cmd.clone(),
     }
 }
 
@@ -426,7 +446,7 @@ impl Core {
     fn should_poll_chunks(&self) -> bool {
         self.active
             .as_ref()
-            .map(|a| a.is_meeting || self.cfg.model.engine == config::Engine::Local)
+            .map(|a| a.is_meeting || self.cfg.model.engine != config::Engine::Cloud)
             .unwrap_or(false)
     }
 
@@ -472,6 +492,15 @@ impl Core {
     }
 
     fn on_hotkey(&mut self, ev: HotkeyEvent) {
+        if ev == HotkeyEvent::PasteLast {
+            let hwnd = if foreground::foreground_is_self() {
+                0
+            } else {
+                foreground::foreground_hwnd()
+            };
+            self.shared.show_paste_last(hwnd);
+            return;
+        }
         match (self.cfg.hotkey.mode, ev) {
             // Push-to-talk: hold to record, release to transcribe.
             (ActivationMode::PushToTalk, HotkeyEvent::Pressed) => self.start_recording(),
@@ -479,6 +508,37 @@ impl Core {
             // Toggle: first press starts, second press stops.
             (ActivationMode::Toggle, HotkeyEvent::Pressed) => self.toggle(),
             (ActivationMode::Toggle, HotkeyEvent::Released) => {}
+            (_, HotkeyEvent::PasteLast) => {}
+        }
+    }
+
+    fn paste_into(&mut self, target_hwnd: isize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if target_hwnd != 0 {
+            foreground::focus_hwnd(target_hwnd);
+            std::thread::sleep(Duration::from_millis(70));
+        }
+        match inject::deliver(
+            text,
+            self.cfg.output.method,
+            self.cfg.output.restore_clipboard,
+        ) {
+            Ok(()) => {
+                let words = text.split_whitespace().count();
+                self.shared.notice(
+                    NoticeKind::Success,
+                    format!(
+                        "Pasted from history - {words} {}",
+                        if words == 1 { "word" } else { "words" }
+                    ),
+                );
+            }
+            Err(e) => {
+                self.shared
+                    .notice(NoticeKind::Error, format!("Couldn't paste history entry: {e:#}"));
+            }
         }
     }
 
@@ -543,7 +603,35 @@ impl Core {
                 self.next_session_id += 1;
                 let app = foreground::foreground_app();
                 let hwnd = foreground::foreground_hwnd();
+                let title = foreground::foreground_title();
+                let site = if foreground::app_profile(&app) == foreground::AppProfile::Browser {
+                    foreground::browser_site(&title)
+                } else {
+                    None
+                };
+                let config_dir = self
+                    .config_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."));
+                let terms = foreground::workspace_terms(
+                    &title,
+                    &app,
+                    &self.cfg.text.workspace_dirs,
+                    config_dir,
+                );
+                let prompt_override = if terms.is_empty() {
+                    None
+                } else {
+                    let base = combined_initial_prompt(&self.cfg.text);
+                    let joined = terms.join(", ");
+                    Some(if base.is_empty() {
+                        format!("Project files and identifiers: {joined}.")
+                    } else {
+                        format!("{base} Project files: {joined}.")
+                    })
+                };
                 let model = asr::model_display_name(&self.cfg.model_path(&self.config_path));
+                self.shared.set_partial_text("");
                 self.active = Some(ActiveSession {
                     id,
                     recorder,
@@ -551,6 +639,8 @@ impl Core {
                     next_seq: 0,
                     app,
                     hwnd,
+                    site,
+                    prompt_override,
                     model,
                     total_audio_ms: 0,
                     wav_chunks: Vec::new(),
@@ -614,6 +704,8 @@ impl Core {
                     next_seq: 0,
                     app: "Meeting Notes".into(),
                     hwnd: 0,
+                    site: None,
+                    prompt_override: None,
                     model,
                     total_audio_ms: 0,
                     wav_chunks: Vec::new(),
@@ -637,37 +729,101 @@ impl Core {
     }
 
     fn stop_meeting(&mut self) {
-        let Some(act) = self.active.take() else {
+        let Some(mut act) = self.active.take() else {
             return;
         };
         let min_rms = if self.cfg.audio.whisper_mode { 0.00018 } else { 0.0008 };
-        let (_mono, rate) = act.recorder.stop();
+        let (mut mic_16k, lb_opt) = act.recorder.stop_tracks();
         overlay::play_cue(false, self.cfg.audio.sound_cue);
-        let mut audio16k = audio::resample_to_16k(&_mono, rate);
-        let tail_silent =
-            audio16k.len() < (audio::TARGET_RATE as usize / 3) || audio::rms(&audio16k) < min_rms;
-        if self.cfg.audio.whisper_mode && !tail_silent {
-            audio::boost_quiet_audio(&mut audio16k);
+        if self.cfg.audio.denoise && !mic_16k.is_empty() {
+            audio::denoise_16k(&mut mic_16k);
         }
-        let job_audio = if tail_silent { Vec::new() } else { audio16k };
-        let tail_ms = (job_audio.len() as u64 * 1000) / audio::TARGET_RATE as u64;
-        let seq = act.next_seq;
+        let has_lb = lb_opt.is_some();
+        let mic_active =
+            mic_16k.len() >= (audio::TARGET_RATE as usize / 3) && audio::rms(&mic_16k) >= min_rms;
+        if self.cfg.audio.whisper_mode && mic_active {
+            audio::boost_quiet_audio(&mut mic_16k);
+        }
+
+        let mut sent_any = false;
+        let mut last_seq = act.next_seq;
+        let mut tail_ms = 0u64;
+
+        if mic_active {
+            let seq = act.next_seq;
+            act.next_seq += 1;
+            last_seq = seq;
+            tail_ms += (mic_16k.len() as u64 * 1000) / audio::TARGET_RATE as u64;
+            if self
+                .job_tx
+                .try_send(asr::AsrJob {
+                    session_id: act.id,
+                    seq,
+                    audio_16k: mic_16k,
+                    speaker: if has_lb { Some("You") } else { None },
+                    prompt_override: None,
+                })
+                .is_ok()
+            {
+                sent_any = true;
+            }
+        }
+
+        if let Some(mut lb_16k) = lb_opt {
+            if self.cfg.audio.denoise && !lb_16k.is_empty() {
+                audio::denoise_16k(&mut lb_16k);
+            }
+            let lb_active =
+                lb_16k.len() >= (audio::TARGET_RATE as usize / 3) && audio::rms(&lb_16k) >= min_rms;
+            if lb_active {
+                if self.cfg.audio.whisper_mode {
+                    audio::boost_quiet_audio(&mut lb_16k);
+                }
+                let seq = act.next_seq;
+                act.next_seq += 1;
+                last_seq = seq;
+                tail_ms += (lb_16k.len() as u64 * 1000) / audio::TARGET_RATE as u64;
+                if self
+                    .job_tx
+                    .try_send(asr::AsrJob {
+                        session_id: act.id,
+                        seq,
+                        audio_16k: lb_16k,
+                        speaker: Some("Remote"),
+                        prompt_override: None,
+                    })
+                    .is_ok()
+                {
+                    sent_any = true;
+                }
+            }
+        }
+
+        if !sent_any {
+            let seq = act.next_seq;
+            last_seq = seq;
+            if self
+                .job_tx
+                .try_send(asr::AsrJob {
+                    session_id: act.id,
+                    seq,
+                    audio_16k: Vec::new(),
+                    speaker: None,
+                    prompt_override: None,
+                })
+                .is_err()
+            {
+                if let Some(m) = self.meeting.take() {
+                    let _ = m.note.finish();
+                }
+                self.refresh_phase();
+                return;
+            }
+        }
+
         if let Some(m) = self.meeting.as_mut() {
             m.total_audio_ms += tail_ms;
-            m.final_seq = Some(seq);
-        }
-        if self
-            .job_tx
-            .try_send(asr::AsrJob {
-                session_id: act.id,
-                seq,
-                audio_16k: job_audio,
-            })
-            .is_err()
-        {
-            if let Some(m) = self.meeting.take() {
-                let _ = m.note.finish();
-            }
+            m.final_seq = Some(last_seq);
         }
         self.refresh_phase();
     }
@@ -677,11 +833,13 @@ impl Core {
         id: u64,
         app: &str,
         hwnd: isize,
+        site: Option<&'static str>,
         model: &str,
     ) -> &mut PendingSession {
         self.sessions.entry(id).or_insert_with(|| PendingSession {
             app: app.to_string(),
             hwnd,
+            site,
             model: model.to_string(),
             total_audio_ms: 0,
             stop_at: None,
@@ -698,6 +856,76 @@ impl Core {
         let Some(act) = self.active.as_mut() else {
             return;
         };
+        let min_rms = if self.cfg.audio.whisper_mode { 0.00018 } else { 0.0008 };
+        if act.is_meeting {
+            let Some((mut mic_16k, lb_opt)) = act
+                .recorder
+                .drain_tracks_if_ready(CHUNK_MIN_SECS, CHUNK_MAX_SECS, CHUNK_PAUSE_MS)
+            else {
+                return;
+            };
+            if self.cfg.audio.denoise && !mic_16k.is_empty() {
+                audio::denoise_16k(&mut mic_16k);
+            }
+            let has_lb = lb_opt.is_some();
+            let mic_active = audio::rms(&mic_16k) >= min_rms;
+            if mic_active {
+                if self.cfg.audio.whisper_mode {
+                    audio::boost_quiet_audio(&mut mic_16k);
+                }
+                let audio_ms = (mic_16k.len() as u64 * 1000) / audio::TARGET_RATE as u64;
+                let seq = act.next_seq;
+                if self
+                    .job_tx
+                    .try_send(asr::AsrJob {
+                        session_id: act.id,
+                        seq,
+                        audio_16k: mic_16k,
+                        speaker: if has_lb { Some("You") } else { None },
+                        prompt_override: None,
+                    })
+                    .is_ok()
+                {
+                    act.next_seq += 1;
+                    act.total_audio_ms += audio_ms;
+                    if let Some(m) = self.meeting.as_mut() {
+                        m.total_audio_ms = act.total_audio_ms;
+                    }
+                }
+            }
+            if let Some(mut lb_16k) = lb_opt {
+                if self.cfg.audio.denoise && !lb_16k.is_empty() {
+                    audio::denoise_16k(&mut lb_16k);
+                }
+                let lb_active = lb_16k.len() >= (audio::TARGET_RATE as usize / 3)
+                    && audio::rms(&lb_16k) >= min_rms;
+                if lb_active {
+                    if self.cfg.audio.whisper_mode {
+                        audio::boost_quiet_audio(&mut lb_16k);
+                    }
+                    let audio_ms = (lb_16k.len() as u64 * 1000) / audio::TARGET_RATE as u64;
+                    let seq = act.next_seq;
+                    if self
+                        .job_tx
+                        .try_send(asr::AsrJob {
+                            session_id: act.id,
+                            seq,
+                            audio_16k: lb_16k,
+                            speaker: Some("Remote"),
+                            prompt_override: None,
+                        })
+                        .is_ok()
+                    {
+                        act.next_seq += 1;
+                        act.total_audio_ms += audio_ms;
+                        if let Some(m) = self.meeting.as_mut() {
+                            m.total_audio_ms = act.total_audio_ms;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let Some((mono, rate)) = act
             .recorder
             .drain_chunk_if_ready(CHUNK_MIN_SECS, CHUNK_MAX_SECS, CHUNK_PAUSE_MS)
@@ -705,11 +933,13 @@ impl Core {
             return;
         };
         let mut audio16k = audio::resample_to_16k(&mono, rate);
+        if self.cfg.audio.denoise && !audio16k.is_empty() {
+            audio::denoise_16k(&mut audio16k);
+        }
         let save_wav = !self.cfg.audio.wav_dir.trim().is_empty();
         if save_wav {
             act.wav_chunks.push(audio16k.clone());
         }
-        let min_rms = if self.cfg.audio.whisper_mode { 0.00018 } else { 0.0008 };
         if audio::rms(&audio16k) < min_rms {
             return;
         }
@@ -721,27 +951,24 @@ impl Core {
         let seq = act.next_seq;
         let app = act.app.clone();
         let hwnd = act.hwnd;
+        let site = act.site;
+        let prompt_override = act.prompt_override.clone();
         let model = act.model.clone();
-        let is_meeting = act.is_meeting;
         let secs = audio16k.len() as f32 / audio::TARGET_RATE as f32;
         println!("\u{2026} streaming chunk #{} ({secs:.1}s)", seq + 1);
         match self.job_tx.try_send(asr::AsrJob {
             session_id: id,
             seq,
             audio_16k: audio16k,
+            speaker: None,
+            prompt_override,
         }) {
             Ok(()) => {
                 act.next_seq += 1;
                 act.total_audio_ms += audio_ms;
                 let total_audio_ms = act.total_audio_ms;
-                if is_meeting {
-                    if let Some(m) = self.meeting.as_mut() {
-                        m.total_audio_ms = total_audio_ms;
-                    }
-                } else {
-                    let pend = self.ensure_pending_session(id, &app, hwnd, &model);
-                    pend.total_audio_ms = total_audio_ms;
-                }
+                let pend = self.ensure_pending_session(id, &app, hwnd, site, &model);
+                pend.total_audio_ms = total_audio_ms;
             }
             Err(channel::TrySendError::Full(_)) => {
                 eprintln!("[grim] transcription backlog full - chunk dropped");
@@ -775,6 +1002,9 @@ impl Core {
         }
 
         let mut audio16k = audio::resample_to_16k(&mono, rate);
+        if self.cfg.audio.denoise && !audio16k.is_empty() {
+            audio::denoise_16k(&mut audio16k);
+        }
         let min_rms = if self.cfg.audio.whisper_mode { 0.00018 } else { 0.0008 };
         let tail_silent = audio16k.len() < (audio::TARGET_RATE as usize / 3)
             || audio::rms(&audio16k) < min_rms;
@@ -845,31 +1075,43 @@ impl Core {
 
         let id = act.id;
         let hwnd_now = foreground::foreground_hwnd();
-        let (app, hwnd) = if hwnd_now != 0 {
-            (foreground::foreground_app(), hwnd_now)
+        let (app, hwnd, site) = if hwnd_now != 0 {
+            let app_now = foreground::foreground_app();
+            let title_now = foreground::foreground_title();
+            let site_now = if foreground::app_profile(&app_now) == foreground::AppProfile::Browser {
+                foreground::browser_site(&title_now)
+            } else {
+                None
+            };
+            (app_now, hwnd_now, site_now)
         } else {
-            (act.app, act.hwnd)
+            (act.app, act.hwnd, act.site)
         };
+        let prompt_override = act.prompt_override;
         let model = act.model;
         let total_audio_ms = act.total_audio_ms + tail_ms;
         match self.job_tx.try_send(asr::AsrJob {
             session_id: id,
             seq,
             audio_16k: job_audio,
+            speaker: None,
+            prompt_override,
         }) {
             Ok(()) => {
-                let pend = self.ensure_pending_session(id, &app, hwnd, &model);
+                let pend = self.ensure_pending_session(id, &app, hwnd, site, &model);
                 pend.app = app;
                 pend.hwnd = hwnd;
+                pend.site = site;
                 pend.total_audio_ms = total_audio_ms;
                 pend.stop_at = Some(Instant::now());
                 pend.final_seq = Some(seq);
             }
             Err(channel::TrySendError::Full(_)) => {
                 if act.next_seq > 0 {
-                    let pend = self.ensure_pending_session(id, &app, hwnd, &model);
+                    let pend = self.ensure_pending_session(id, &app, hwnd, site, &model);
                     pend.app = app;
                     pend.hwnd = hwnd;
+                    pend.site = site;
                     pend.stop_at = Some(Instant::now());
                     pend.final_seq = Some(act.next_seq - 1);
                 } else {
@@ -912,15 +1154,18 @@ impl Core {
             }
             if act.next_seq > 0 {
                 let id = act.id;
-                let pend = self.ensure_pending_session(id, &act.app, act.hwnd, &act.model);
+                let pend = self.ensure_pending_session(id, &act.app, act.hwnd, act.site, &act.model);
                 pend.cancelled = true;
                 pend.final_seq = Some(act.next_seq);
                 let _ = self.job_tx.try_send(asr::AsrJob {
                     session_id: id,
                     seq: act.next_seq,
                     audio_16k: Vec::new(),
+                    speaker: None,
+                    prompt_override: None,
                 });
             }
+            self.shared.set_partial_text("");
             eprintln!("[grim] recording cancelled");
             self.shared
                 .notice(NoticeKind::Info, "Cancelled \u{2014} nothing was pasted");
@@ -942,18 +1187,35 @@ impl Core {
         match res.outcome {
             Ok(tr) => {
                 let seq = tr.seq;
+                let mut partial_preview = String::new();
                 let ready = if let Some(pend) = self.sessions.get_mut(&res.session_id) {
                     if pend.chunks.len() <= seq {
                         pend.chunks.resize_with(seq + 1, || None);
                     }
                     pend.chunks[seq] = Some(tr);
-                    pend.is_ready()
+                    let r = pend.is_ready();
+                    if !r && !pend.cancelled {
+                        partial_preview = pend
+                            .chunks
+                            .iter()
+                            .flatten()
+                            .map(|c| c.text.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                    }
+                    r
                 } else {
                     false
                 };
                 if !ready {
+                    if !partial_preview.is_empty() {
+                        let cleaned_partial = postprocess::clean(&partial_preview, &self.cfg.text);
+                        self.shared.set_partial_text(&cleaned_partial);
+                    }
                     return;
                 }
+                self.shared.set_partial_text("");
                 let Some(pend) = self.sessions.remove(&res.session_id) else {
                     return;
                 };
@@ -1018,7 +1280,8 @@ impl Core {
                     }
                 };
                 let profile = foreground::app_profile(&pend.app);
-                let style_rule = postprocess::find_style(&pend.app, profile, &self.cfg.text.styles);
+                let style_rule =
+                    postprocess::find_style(&pend.app, pend.site, profile, &self.cfg.text.styles);
                 let profile_label = match profile {
                     foreground::AppProfile::Chat => "Chat / Messaging",
                     foreground::AppProfile::Terminal => "Terminal / Shell",
@@ -1264,8 +1527,10 @@ impl Core {
                 let cleaned = postprocess::clean(&tr.text, &self.cfg.text);
                 if !cleaned.is_empty() {
                     let offset = m.note.started.elapsed().as_secs();
-                    if let Err(e) = m.note.append_segment(offset, &cleaned) {
+                    if let Err(e) = m.note.append_labeled_segment(offset, tr.speaker, &cleaned) {
                         eprintln!("[grim] meeting append failed: {e:#}");
+                    } else if let Some(spk) = tr.speaker {
+                        println!("\u{bb} [meeting {}] {spk}: {cleaned}", notes::fmt_mmss(offset));
                     } else {
                         println!("\u{bb} [meeting {}] {cleaned}", notes::fmt_mmss(offset));
                     }
@@ -1337,6 +1602,20 @@ impl Core {
                 .notice(NoticeKind::Error, format!("Invalid trigger: {e}"));
             return;
         }
+        let paste_last_trigger = if new_cfg.hotkey.paste_last.trim().is_empty() {
+            None
+        } else {
+            match Trigger::parse(&new_cfg.hotkey.paste_last) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    self.shared.notice(
+                        NoticeKind::Error,
+                        format!("Invalid paste_last hotkey: {e}"),
+                    );
+                    return;
+                }
+            }
+        };
         if let Err(e) = new_cfg.save(&self.config_path) {
             eprintln!("[grim] could not save config: {e:#}");
             self.shared
@@ -1351,6 +1630,7 @@ impl Core {
         if let Ok(t) = Trigger::parse(&new_cfg.hotkey.trigger) {
             hotkey::set_trigger(t);
         }
+        hotkey::set_paste_last(paste_last_trigger);
         self.cfg = new_cfg.clone();
         self.shared.set_config(new_cfg);
         let _ = self.worker_cfg_tx.send(worker_config(&self.cfg, &self.cfg.model_path(&self.config_path)));
@@ -1507,10 +1787,12 @@ struct Cli {
     export_icon: Option<PathBuf>,
     /// Open the dashboard right away.
     ui: bool,
+    /// Start the loopback HTTP JSON API on this port (`--serve [port]`).
+    serve_port: Option<u16>,
 }
 
 fn parse_args() -> Result<Cli> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     let mut cli = Cli {
         config: config::Config::default_path(),
         ..Cli::default()
@@ -1539,12 +1821,23 @@ fn parse_args() -> Result<Cli> {
                 cli.export_icon = Some(PathBuf::from(p));
             }
             "--ui" => cli.ui = true,
+            "--serve" => {
+                let port = match args.peek().and_then(|s| s.parse::<u16>().ok()) {
+                    Some(p) => {
+                        let _ = args.next();
+                        p
+                    }
+                    None => 7865,
+                };
+                cli.serve_port = Some(port);
+            }
             "--help" | "-h" => {
                 println!(
-                    "usage: grim [--config <grim.toml>] [--ui] [--list-devices] [--test-mic] [--file <clip.wav>] [--sniff-keys]"
+                    "usage: grim [--config <grim.toml>] [--ui] [--serve [port]] [--list-devices] [--test-mic] [--file <clip.wav>] [--sniff-keys]"
                 );
                 println!("  (no flags)      run in the tray: hold/toggle the hotkey to dictate");
                 println!("  --ui            open the dashboard window");
+                println!("  --serve [port]  start local 127.0.0.1 HTTP API (default port 7865)");
                 println!("  --file <wav>    transcribe a WAV file once and print the text");
                 println!("  --list-devices  list microphone names");
                 println!("  --test-mic      record 4 s from the microphone and report levels");
@@ -1604,17 +1897,22 @@ fn test_mic(cfg: &Config) -> Result<()> {
 
 /// `grim --file clip.wav`: runs the full model pipeline once and prints the cleaned transcript.
 fn transcribe_file(cfg: &Config, model_path: &std::path::Path, wav: &std::path::Path) -> Result<()> {
-    let audio16k = audio::load_wav_as_16k_mono(wav)?;
+    let mut audio16k = audio::load_wav_as_16k_mono(wav)?;
+    if cfg.audio.denoise && !audio16k.is_empty() {
+        audio::denoise_16k(&mut audio16k);
+    }
     let secs = audio16k.len() as f64 / audio::TARGET_RATE as f64;
 
     let mut load_ms = 0.0;
     let t1 = Instant::now();
     let (raw, lang) = if cfg.model.engine == config::Engine::Cloud {
         cloud::transcribe(&audio16k, &cfg.cloud, &cfg.model.language)?
+    } else if cfg.model.engine == config::Engine::FastLocal && !cfg.model.fast_cmd.trim().is_empty() {
+        asr::transcribe_fast_cmd(&audio16k, &cfg.model.fast_cmd)?
     } else {
         let t0 = Instant::now();
         let mut engine = asr::AsrEngine::load(&asr::WorkerConfig {
-            engine: config::Engine::Local,
+            engine: cfg.model.engine,
             cloud: cfg.cloud.clone(),
             model_path: model_path.to_path_buf(),
             threads: cfg.model.threads,
@@ -1622,8 +1920,9 @@ fn transcribe_file(cfg: &Config, model_path: &std::path::Path, wav: &std::path::
             initial_prompt: combined_initial_prompt(&cfg.text),
             flash_attn: cfg.model.flash_attn,
             use_gpu: cfg.model.use_gpu,
-        beam_size: cfg.model.beam_size,
+            beam_size: cfg.model.beam_size,
             unload_after_minutes: 0,
+            fast_cmd: cfg.model.fast_cmd.clone(),
         })?;
         load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         engine.transcribe(&audio16k)?
@@ -1654,6 +1953,7 @@ mod tests {
             text: text.to_string(),
             transcribe_ms: ms,
             language: "en".to_string(),
+            speaker: None,
         }
     }
 
@@ -1662,6 +1962,7 @@ mod tests {
         let mut p = PendingSession {
             app: "Notepad".into(),
             hwnd: 0,
+            site: None,
             model: "large-v3-turbo-q5_0".into(),
             total_audio_ms: 25_000,
             stop_at: None,

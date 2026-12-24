@@ -11,7 +11,9 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 #[cfg(windows)]
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, SetForegroundWindow,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppProfile {
@@ -133,6 +135,157 @@ pub fn foreground_app() -> String {
     {
         "App".into()
     }
+}
+
+/// Active window title (empty if unavailable).
+pub fn foreground_title() -> String {
+    #[cfg(windows)]
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len <= 0 {
+            return String::new();
+        }
+        OsString::from_wide(&buf[..len as usize])
+            .to_string_lossy()
+            .into_owned()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            if let Ok(out) = std::process::Command::new("xdotool")
+                .args(["getactivewindow", "getwindowname"])
+                .output()
+            {
+                if out.status.success() {
+                    return String::from_utf8_lossy(&out.stdout).trim().to_string();
+                }
+            }
+        }
+        String::new()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        String::new()
+    }
+}
+
+/// Extracts well-known web app / site names from a browser window title.
+pub fn browser_site(title: &str) -> Option<&'static str> {
+    let l = title.to_ascii_lowercase();
+    for (needle, name) in [
+        ("gmail", "Gmail"),
+        ("github", "GitHub"),
+        ("whatsapp", "WhatsApp"),
+        ("youtube", "YouTube"),
+        ("slack", "Slack"),
+        ("notion", "Notion"),
+        ("google docs", "Google Docs"),
+        ("stackoverflow", "StackOverflow"),
+        ("reddit", "Reddit"),
+        ("chatgpt", "ChatGPT"),
+        ("claude", "Claude"),
+    ] {
+        if l.contains(needle) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Restores keyboard focus to `hwnd` before pasting from Paste Last.
+pub fn focus_hwnd(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        let _ = SetForegroundWindow(hwnd as _);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            let _ = std::process::Command::new("xdotool")
+                .args(["windowactivate", &hwnd.to_string()])
+                .status();
+        }
+    }
+}
+
+/// Indexes up to ~20 source filenames from the active project workspace when focused in a code IDE.
+pub fn workspace_terms(
+    title: &str,
+    app: &str,
+    extra_dirs: &[String],
+    config_dir: &std::path::Path,
+) -> Vec<String> {
+    if app_profile(app) != AppProfile::Code {
+        return Vec::new();
+    }
+    let title_l = title.to_ascii_lowercase();
+    let mut roots: Vec<std::path::PathBuf> = extra_dirs
+        .iter()
+        .map(|s| std::path::PathBuf::from(s.trim()))
+        .filter(|p| p.is_dir())
+        .collect();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    if config_dir.is_dir() {
+        roots.push(config_dir.to_path_buf());
+    }
+
+    let mut chosen: Option<std::path::PathBuf> = None;
+    for r in &roots {
+        if let Some(name) = r.file_name().and_then(|s| s.to_str()) {
+            if title_l.contains(&name.to_ascii_lowercase()) {
+                chosen = Some(r.clone());
+                break;
+            }
+        }
+    }
+    let root = chosen.or_else(|| roots.into_iter().next());
+    let Some(root) = root else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut stack = vec![(root, 0usize)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > 180 || out.len() >= 18 {
+                break;
+            }
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | "dist") {
+                continue;
+            }
+            if p.is_dir() {
+                if depth < 2 {
+                    stack.push((p, depth + 1));
+                }
+            } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                if matches!(
+                    ext,
+                    "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "md" | "toml"
+                ) && !out.contains(&name)
+                {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "linux")]

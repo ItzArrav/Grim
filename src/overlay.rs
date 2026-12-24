@@ -24,8 +24,10 @@ use crossbeam_channel::Receiver;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 #[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
+    GetTextExtentPoint32W, SelectObject, SetBkColor, SetBkMode, SetTextColor, TextOutW,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HBITMAP, HDC,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
@@ -233,10 +235,77 @@ impl DibSurface {
         }
     }
 
+    #[allow(dead_code)]
+    fn as_slice(&self) -> &[u32] {
+        // SAFETY: `pixels` points to `w * h` contiguous `u32` pixels owned until `Drop`.
+        unsafe { std::slice::from_raw_parts(self.pixels, (self.w * self.h) as usize) }
+    }
+
     fn as_slice_mut(&mut self) -> &mut [u32] {
         // SAFETY: `pixels` points to `w * h` contiguous `u32` pixels owned until `Drop`.
         unsafe { std::slice::from_raw_parts_mut(self.pixels, (self.w * self.h) as usize) }
     }
+}
+
+#[cfg(windows)]
+fn rasterize_partial_text(
+    text: &str,
+    scale: f32,
+    surface: &mut Option<DibSurface>,
+) -> Option<(usize, usize)> {
+    let w_units = wide(text);
+    let max_w = (250.0 * scale).round() as i32;
+    let max_h = (28.0 * scale).round() as i32;
+    let need_new = surface
+        .as_ref()
+        .map(|s| s.w != max_w || s.h != max_h)
+        .unwrap_or(true);
+    if need_new {
+        *surface = DibSurface::new(max_w, max_h);
+    }
+    let surf = surface.as_mut()?;
+    surf.as_slice_mut().fill(0);
+
+    unsafe {
+        let face = wide("Segoe UI");
+        let fh = -(13.0 * scale).round() as i32;
+        let font = CreateFontW(fh, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+        if font.is_null() {
+            return None;
+        }
+        let old_font = SelectObject(surf.hdc, font as _);
+        let len = (w_units.len().saturating_sub(1)) as i32;
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        GetTextExtentPoint32W(surf.hdc, w_units.as_ptr(), len, &mut sz);
+        SetBkColor(surf.hdc, 0x0000_0000);
+        SetBkMode(surf.hdc, 1); // TRANSPARENT
+        SetTextColor(surf.hdc, 0x00FF_FFFF);
+        TextOutW(surf.hdc, 0, ((max_h - sz.cy) / 2).max(0), w_units.as_ptr(), len);
+        SelectObject(surf.hdc, old_font);
+        DeleteObject(font as _);
+        Some(((sz.cx.clamp(1, max_w)) as usize, max_h as usize))
+    }
+}
+
+/// Returns a crisp trailing word-bounded preview (`<= max_chars`) for the live pill.
+pub fn tail_preview(s: &str, max_chars: usize) -> String {
+    let trimmed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = trimmed.chars().count();
+    if count <= max_chars || max_chars < 6 {
+        return trimmed;
+    }
+    let skip = count - (max_chars - 3);
+    let mut byte_idx = trimmed
+        .char_indices()
+        .nth(skip)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    if let Some(sp) = trimmed[byte_idx..].find(' ') {
+        if sp < 10 {
+            byte_idx += sp + 1;
+        }
+    }
+    format!("...{}", &trimmed[byte_idx..])
 }
 
 #[cfg(windows)]
@@ -343,6 +412,11 @@ fn run_overlay(shared: Arc<Shared>, wake_rx: Receiver<()>) {
     let mut visible = false;
     let mut timer_active = false;
     let mut surface: Option<DibSurface> = None;
+    let mut text_surface: Option<DibSurface> = None;
+    let mut cached_key = (String::new(), 0i32);
+    let mut cached_tw = 0usize;
+    let mut cached_th = 0usize;
+    let mut extra_w = 0.0f32;
     let mut reveal = 0.0f32;
     let mut smoothed_level = 0.0f32;
     let mut active_mode = VisualMode::Recording;
@@ -400,11 +474,14 @@ fn run_overlay(shared: Arc<Shared>, wake_rx: Receiver<()>) {
 
         if reveal <= 0.001 && phase_mode == VisualMode::Hidden {
             if visible {
-                // SAFETY: hides the overlay without stealing focus, then frees the DIB surface.
+                // SAFETY: hides the overlay without stealing focus, then frees the DIB surfaces.
                 unsafe {
                     ShowWindow(hwnd, SW_HIDE);
                 }
                 surface = None;
+                text_surface = None;
+                cached_key.0.clear();
+                extra_w = 0.0;
                 visible = false;
             }
             smoothed_level = 0.0;
@@ -436,6 +513,37 @@ fn run_overlay(shared: Arc<Shared>, wake_rx: Receiver<()>) {
             continue;
         };
 
+        let partial = if active_mode == VisualMode::Hidden {
+            String::new()
+        } else {
+            let raw = lock(&shared.partial_text).clone();
+            tail_preview(&raw, 38)
+        };
+        let dpi_key = (scale * 100.0).round() as i32;
+        if partial.is_empty() {
+            cached_key.0.clear();
+            cached_tw = 0;
+            cached_th = 0;
+        } else if cached_key.0 != partial || cached_key.1 != dpi_key {
+            cached_key = (partial.clone(), dpi_key);
+            if let Some((tw, th)) = rasterize_partial_text(&partial, scale, &mut text_surface) {
+                cached_tw = tw;
+                cached_th = th;
+            } else {
+                cached_tw = 0;
+                cached_th = 0;
+            }
+        }
+        let target_extra = if cached_tw > 0 {
+            ((cached_tw as f32 / scale) + 18.0).clamp(72.0, 260.0)
+        } else {
+            0.0
+        };
+        extra_w += (target_extra - extra_w) * (dt * 12.0).min(1.0);
+        if extra_w < 0.25 && target_extra == 0.0 {
+            extra_w = 0.0;
+        }
+
         let raw_level = f32::from_bits(shared.level.load(Ordering::Relaxed));
         let sens = if whisper_mode { 14.0 } else { 4.5 };
         let target_lvl = if active_mode == VisualMode::Transcribing {
@@ -449,6 +557,14 @@ fn run_overlay(shared: Arc<Shared>, wake_rx: Receiver<()>) {
         let elapsed = t0.elapsed().as_secs_f32();
         update_bars(&mut bars, smoothed_level, active_mode, elapsed, dt);
 
+        let strip = if cached_tw > 0 && extra_w > 18.0 {
+            text_surface
+                .as_mut()
+                .map(|ts| (ts.as_slice(), ts.w as usize, cached_tw, cached_th))
+        } else {
+            None
+        };
+
         render_frame_rgb(
             surf.as_slice_mut(),
             w as usize,
@@ -460,6 +576,8 @@ fn run_overlay(shared: Arc<Shared>, wake_rx: Receiver<()>) {
             aura_rgb,
             smoothed_level,
             &bars,
+            extra_w,
+            strip,
         );
 
         // SAFETY: updates the layered window position and pre-multiplied ARGB bitmap cleanly.
@@ -578,7 +696,20 @@ pub fn render_frame(
     level: f32,
     bars: &[f32; BAR_COUNT],
 ) {
-    render_frame_rgb(buf, w, h, scale, alpha, slide_t, mode, aura_color(mode), level, bars);
+    render_frame_rgb(
+        buf,
+        w,
+        h,
+        scale,
+        alpha,
+        slide_t,
+        mode,
+        aura_color(mode),
+        level,
+        bars,
+        0.0,
+        None,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -593,6 +724,8 @@ fn render_frame_rgb(
     aura_rgb: [f32; 3],
     level: f32,
     bars: &[f32; BAR_COUNT],
+    extra_w: f32,
+    text_strip: Option<(&[u32], usize, usize, usize)>,
 ) {
     if buf.len() < w * h || w < 8 || h < 8 {
         return;
@@ -622,7 +755,7 @@ fn render_frame_rgb(
         *slot = gauss * edge * edge * (3.0 - 2.0 * edge);
     }
 
-    let pill_w = 96.0 * scale * pill_scale;
+    let pill_w = (96.0 + extra_w) * scale * pill_scale;
     let pill_h = 44.0 * scale * pill_scale;
     let pill_hw = pill_w * 0.5;
     let pill_hh = pill_h * 0.5;
@@ -639,8 +772,14 @@ fn render_frame_rgb(
     let bar_step = 5.6 * scale * pill_scale;
     let bar_hw = bar_w * 0.5;
     let bar_r = bar_hw;
-    let bar_span_start = cx - (BAR_COUNT as f32 - 1.0) * 0.5 * bar_step;
+    let bars_cx = cx - extra_w * 0.5 * scale * pill_scale;
+    let bar_span_start = bars_cx - (BAR_COUNT as f32 - 1.0) * 0.5 * bar_step;
     let bar_bloom = 0.40 + 0.60 * ease_pos;
+    let text_x0 = (bars_cx + 36.0 * scale * pill_scale).round() as isize;
+    let text_y0 = text_strip
+        .map(|(_, _, _, th)| (pill_cy - th as f32 * 0.5).round() as isize)
+        .unwrap_or(0);
+    let text_alpha = ((extra_w - 16.0) / 36.0).clamp(0.0, 1.0);
 
     for y in 0..h {
         let dist_bottom = (h - 1 - y) as f32;
@@ -703,6 +842,21 @@ fn render_frame_rgb(
                                 (0.98, 0.97, 0.96)
                             };
                             blend_over(&mut px, br, bg, bb, 0.96 * b_cov * oa);
+                        }
+                    }
+
+                    // Live partial transcript preview to the right of the bars.
+                    if let Some((strip, stride, tw, th)) = text_strip {
+                        if text_alpha > 0.01 && fx < cx + pill_hw - 14.0 * scale {
+                            let tx = x as isize - text_x0;
+                            let ty = y as isize - text_y0;
+                            if tx >= 0 && (tx as usize) < tw && ty >= 0 && (ty as usize) < th {
+                                let lum = ((strip[ty as usize * stride + tx as usize] >> 8) & 0xFF) as f32
+                                    / 255.0;
+                                if lum > 0.01 {
+                                    blend_over(&mut px, 0.95, 0.95, 0.97, lum * oa * cov * text_alpha);
+                                }
+                            }
                         }
                     }
                 }
@@ -772,5 +926,13 @@ mod tests {
         let center_y = h - 44;
         let center_a = (buf[center_y * w + w / 2] >> 24) & 0xFF;
         assert!(center_a > 220);
+    }
+
+    #[test]
+    fn tail_preview_keeps_recent_words() {
+        assert_eq!(tail_preview("short text", 20), "short text");
+        let p = tail_preview("hello world this is a long live dictation test", 24);
+        assert!(p.starts_with("..."));
+        assert!(p.ends_with("dictation test"));
     }
 }

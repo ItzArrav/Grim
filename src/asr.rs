@@ -49,6 +49,8 @@ pub struct WorkerConfig {
     pub beam_size: usize,
     /// 0 = keep resident forever; >0 = drop the model after this many idle minutes.
     pub unload_after_minutes: u64,
+    /// Optional external CLI command when `engine = "fast_local"`.
+    pub fast_cmd: String,
 }
 
 /// "C:\...\models/ggml-base-q5_1.bin" -> "base-q5_1"
@@ -64,6 +66,8 @@ pub struct AsrJob {
     pub session_id: u64,
     pub seq: usize,
     pub audio_16k: Vec<f32>,
+    pub speaker: Option<&'static str>,
+    pub prompt_override: Option<String>,
 }
 
 pub struct WorkerResult {
@@ -77,6 +81,7 @@ pub struct Transcript {
     pub transcribe_ms: u64,
     /// Language whisper detected/used for this clip ("en", "hi", ...).
     pub language: String,
+    pub speaker: Option<&'static str>,
 }
 
 pub struct AsrEngine {
@@ -126,12 +131,47 @@ impl AsrEngine {
             threads: cfg.threads.clamp(1, 32) as i32,
             language,
             initial_prompt,
-            beam_size: cfg.beam_size.clamp(1, 8),
+            beam_size: if cfg.engine == crate::config::Engine::FastLocal {
+                1
+            } else {
+                cfg.beam_size.clamp(1, 8)
+            },
         })
+    }
+
+    pub fn update_runtime(&mut self, cfg: &WorkerConfig) {
+        self.threads = cfg.threads.clamp(1, 32) as i32;
+        self.language = {
+            let l = cfg.language.trim();
+            if l.is_empty() || l.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                Some(l.to_string())
+            }
+        };
+        self.initial_prompt = if cfg.initial_prompt.trim().is_empty() {
+            None
+        } else {
+            Some(cfg.initial_prompt.clone())
+        };
+        self.beam_size = if cfg.engine == crate::config::Engine::FastLocal {
+            1
+        } else {
+            cfg.beam_size.clamp(1, 8)
+        };
     }
 
     /// Transcribes 16 kHz mono f32 PCM. Returns the joined segment text (not yet cleaned) + language.
     pub fn transcribe(&mut self, audio_16k: &[f32]) -> Result<(String, String)> {
+        self.transcribe_with_prompt(audio_16k, None)
+    }
+
+    /// Transcribes 16 kHz mono f32 PCM with an optional per-clip initial prompt override.
+    pub fn transcribe_with_prompt(
+        &mut self,
+        audio_16k: &[f32],
+        prompt_override: Option<&str>,
+    ) -> Result<(String, String)> {
         let strategy = if self.beam_size > 1 {
             SamplingStrategy::BeamSearch {
                 beam_size: self.beam_size as i32,
@@ -154,7 +194,9 @@ impl AsrEngine {
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
-        if let Some(prompt) = &self.initial_prompt {
+        if let Some(p) = prompt_override.map(str::trim).filter(|s| !s.is_empty()) {
+            params.set_initial_prompt(p);
+        } else if let Some(prompt) = &self.initial_prompt {
             params.set_initial_prompt(prompt);
         }
         // The encoder always runs a full 30 s window (1500 audio tokens), even for a
@@ -246,6 +288,8 @@ pub fn spawn_worker(
                         cfg = new_cfg;
                         if model_changed {
                             engine = None;
+                        } else if let Some(eng) = engine.as_mut() {
+                            eng.update_runtime(&cfg);
                         }
                         // `continue` would need a label inside select!, so loop via a sentinel.
                         continue;
@@ -274,14 +318,18 @@ pub fn spawn_worker(
                             text: String::new(),
                             transcribe_ms: 0,
                             language: String::new(),
+                            speaker: job.speaker,
                         }),
                     });
                     continue;
                 }
 
                 last_used = Instant::now();
-                // Cloud mode never loads the local model (keeps memory at the tray baseline).
-                if engine.is_none() && cfg.engine == crate::config::Engine::Local {
+                let use_external_fast = cfg.engine == crate::config::Engine::FastLocal
+                    && !cfg.fast_cmd.trim().is_empty();
+                let need_local_whisper = cfg.engine == crate::config::Engine::Local
+                    || (cfg.engine == crate::config::Engine::FastLocal && !use_external_fast);
+                if engine.is_none() && need_local_whisper {
                     let t0 = Instant::now();
                     match AsrEngine::load(&cfg) {
                         Ok(e) => {
@@ -305,9 +353,14 @@ pub fn spawn_worker(
                 let audio_secs = job.audio_16k.len() as f64 / 16_000.0;
                 let outcome = if cfg.engine == crate::config::Engine::Cloud {
                     crate::cloud::transcribe(&job.audio_16k, &cfg.cloud, &cfg.language)
+                } else if use_external_fast {
+                    transcribe_fast_cmd(&job.audio_16k, &cfg.fast_cmd)
                 } else {
                     match engine.as_mut() {
-                        Some(eng) => eng.transcribe(&job.audio_16k),
+                        Some(eng) => eng.transcribe_with_prompt(
+                            &job.audio_16k,
+                            job.prompt_override.as_deref(),
+                        ),
                         None => continue,
                     }
                 };
@@ -330,6 +383,7 @@ pub fn spawn_worker(
                                 text,
                                 transcribe_ms: ms,
                                 language,
+                                speaker: job.speaker,
                             }),
                         });
                     }
@@ -344,4 +398,54 @@ pub fn spawn_worker(
             }
         })
         .expect("failed to spawn asr worker")
+}
+
+/// Runs an external fast local CLI engine (e.g. `sherpa-onnx-offline` / Parakeet / SenseVoice)
+/// over a temporary 16 kHz mono WAV file and captures stdout.
+pub fn transcribe_fast_cmd(audio_16k: &[f32], cmd_template: &str) -> Result<(String, String)> {
+    let wav_path = std::env::temp_dir().join(format!("grim-fast-{}.wav", std::process::id()));
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: crate::audio::TARGET_RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    {
+        let mut w = hound::WavWriter::create(&wav_path, spec)?;
+        for &s in audio_16k {
+            w.write_sample((s.clamp(-1.0, 1.0) * 32767.0) as i16)?;
+        }
+        w.finalize()?;
+    }
+
+    let wav_str = wav_path.to_string_lossy().into_owned();
+    let parts: Vec<String> = cmd_template
+        .split_whitespace()
+        .map(|tok| tok.replace("{wav}", &wav_str))
+        .collect();
+    if parts.is_empty() {
+        let _ = std::fs::remove_file(&wav_path);
+        anyhow::bail!("[model] fast_cmd is empty");
+    }
+    let mut cmd = std::process::Command::new(&parts[0]);
+    for arg in &parts[1..] {
+        cmd.arg(arg);
+    }
+    if !cmd_template.contains("{wav}") {
+        cmd.arg(&wav_path);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output();
+    let _ = std::fs::remove_file(&wav_path);
+    let out = out.with_context(|| format!("running fast_cmd '{}'", parts[0]))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("fast_cmd failed: {}", err.trim());
+    }
+    let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok((txt, String::new()))
 }

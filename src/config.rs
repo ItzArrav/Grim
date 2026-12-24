@@ -14,6 +14,7 @@ pub struct Config {
     pub output: OutputConfig,
     pub audio: AudioConfig,
     pub text: TextConfig,
+    pub server: ServerConfig,
 }
 
 impl Default for Config {
@@ -27,7 +28,22 @@ impl Default for Config {
             output: OutputConfig::default(),
             audio: AudioConfig::default(),
             text: TextConfig::default(),
+            server: ServerConfig::default(),
         }
+    }
+}
+
+/// Optional local loopback HTTP API for scripts and AI coding agents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    /// Port on `127.0.0.1` (`0` = disabled; overrideable via `--serve <port>`).
+    pub port: u16,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self { port: 0 }
     }
 }
 
@@ -36,6 +52,7 @@ impl Default for Config {
 #[serde(rename_all = "snake_case")]
 pub enum Engine {
     Local,
+    FastLocal,
     Cloud,
 }
 
@@ -74,6 +91,8 @@ pub struct HotkeyConfig {
     pub trigger: String,
     /// "push_to_talk" (hold to talk) or "toggle" (press to start, press again to stop).
     pub mode: ActivationMode,
+    /// Global shortcut that opens the Paste Last history picker (empty = disabled).
+    pub paste_last: String,
 }
 
 impl Default for HotkeyConfig {
@@ -81,6 +100,7 @@ impl Default for HotkeyConfig {
         Self {
             trigger: "copilot".into(),
             mode: ActivationMode::PushToTalk,
+            paste_last: "ctrl+alt+v".into(),
         }
     }
 }
@@ -111,6 +131,9 @@ pub struct ModelConfig {
     pub use_gpu: bool,
     /// 1 = greedy (fastest). >1 = beam search, more accurate but slower (5 is a good accuracy try).
     pub beam_size: usize,
+    /// Optional external CLI command for `engine = "fast_local"` (e.g. `sherpa-onnx-offline ... {wav}`).
+    /// Leave empty to use built-in fast greedy decoding (`beam_size = 1`).
+    pub fast_cmd: String,
 }
 
 impl Default for ModelConfig {
@@ -126,6 +149,7 @@ impl Default for ModelConfig {
             // Beam search (5) protects accuracy and resists repetition loops; pause-based chunking
             // keeps post-release latency ~1-2 s even on long dictations.
             beam_size: 5,
+            fast_cmd: String::new(),
         }
     }
 }
@@ -168,6 +192,8 @@ pub struct AudioConfig {
     pub sound_cue: bool,
     /// Boost quiet whispered audio (lowers silence gate and applies bounded gain normalization).
     pub whisper_mode: bool,
+    /// Pure-Rust RNNoise denoiser before transcription (cleans fan/room noise cleanly).
+    pub denoise: bool,
 }
 
 impl Default for AudioConfig {
@@ -178,6 +204,7 @@ impl Default for AudioConfig {
             wav_dir: String::new(),
             sound_cue: true,
             whisper_mode: false,
+            denoise: true,
         }
     }
 }
@@ -208,6 +235,8 @@ pub struct TextConfig {
     pub styles: Vec<(String, String)>,
     /// Bias Whisper to transcribe Hindi/Hinglish in Latin script instead of Devanagari.
     pub hinglish_latin: bool,
+    /// Extra project folders whose filenames bias Whisper when coding in an IDE.
+    pub workspace_dirs: Vec<String>,
 }
 
 impl Default for TextConfig {
@@ -224,6 +253,7 @@ impl Default for TextConfig {
             ai_polish: false,
             styles: Vec::new(),
             hinglish_latin: false,
+            workspace_dirs: Vec::new(),
         }
     }
 }
@@ -327,8 +357,11 @@ mod tests {
         assert!(back.overlay);
         assert!(back.audio.sound_cue);
         assert!(!back.audio.whisper_mode);
+        assert!(back.audio.denoise);
         assert!(back.text.styles.is_empty());
         assert!(!back.text.hinglish_latin);
+        assert_eq!(back.hotkey.paste_last, "ctrl+alt+v");
+        assert_eq!(back.server.port, 0);
     }
 
     #[test]

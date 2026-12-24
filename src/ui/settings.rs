@@ -22,6 +22,7 @@ const OVERLAY_SUB: &str =
     "Show the compact bottom waveform pill and ambient glow while recording.";
 const SOUND_CUE_SUB: &str = "Play a subtle soft chime when dictation starts and stops.";
 const WHISPER_SUB: &str = "Boost low-volume whispering and lower the silence cutoff.";
+const DENOISE_SUB: &str = "Filter fan and room hiss with built-in pure-Rust RNNoise.";
 const HINGLISH_SUB: &str =
     "Write Hindi/Hinglish in Latin script (e.g. 'kal office jana hai') instead of Devanagari.";
 const WAV_SUB: &str = "Save every recording to clips/ for regression tests.";
@@ -37,7 +38,15 @@ fn trigger_note_parts() -> Vec<(&'static str, FontId, Color32)> {
 
 fn cloud_note_parts() -> Vec<(&'static str, FontId, Color32)> {
     vec![(
-        "Cloud mode uploads each clip to the endpoint above (Groq by default) and needs internet. Local keeps everything on this machine.",
+        "Cloud mode uploads each clip to the endpoint above (Groq by default) and needs internet. Local and Fast stay on this machine.",
+        f_reg(11.75),
+        INK_2,
+    )]
+}
+
+fn fast_note_parts() -> Vec<(&'static str, FontId, Color32)> {
+    vec![(
+        "Fast mode uses greedy Whisper (beam 1, up to ~2x faster), or an external fast CLI command with {wav}.",
         f_reg(11.75),
         INK_2,
     )]
@@ -80,6 +89,7 @@ struct Metrics {
     overlay_row_h: f32,
     cue_row_h: f32,
     whisper_row_h: f32,
+    denoise_row_h: f32,
     wav_row_h: f32,
     card_audio_h: f32,
     right_total: f32,
@@ -162,13 +172,20 @@ impl DashboardApp {
         let model_rows_h: f32 = model_rows.iter().sum();
         let unload_row_h = 9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(UNLOAD_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
         let ai_row_h = 9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(AI_POLISH_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
-        // Engine switch + optional cloud audio / AI chat fields and privacy note.
+        // Engine switch + optional fast/cloud/AI fields and privacy note.
         let engine_block = 17.0 + 7.0 + 34.0 + 14.0;
         let show_cloud_key = self.draft.model.engine == Engine::Cloud || self.draft.text.ai_polish;
-        let num_cloud_fields = usize::from(show_cloud_key)
+        let show_fast_cmd = self.draft.model.engine == Engine::FastLocal;
+        let num_cloud_fields = usize::from(show_fast_cmd)
+            + usize::from(show_cloud_key)
             + if self.draft.model.engine == Engine::Cloud { 2 } else { 0 }
             + if self.draft.text.ai_polish { 2 } else { 0 };
-        let cloud_note_h = 20.0 + para_height(p, ir - 45.0, &cloud_note_parts(), 17.6, -0.02);
+        let note_parts = if self.draft.model.engine == Engine::Cloud || self.draft.text.ai_polish {
+            cloud_note_parts()
+        } else {
+            fast_note_parts()
+        };
+        let cloud_note_h = 20.0 + para_height(p, ir - 45.0, &note_parts, 17.6, -0.02);
         let cloud_extra = if num_cloud_fields > 0 {
             21.0 + (24.0 + 40.0) * num_cloud_fields as f32
                 + 14.0 * (num_cloud_fields - 1) as f32
@@ -196,6 +213,8 @@ impl DashboardApp {
             9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(SOUND_CUE_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
         let whisper_row_h =
             9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(WHISPER_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
+        let denoise_row_h =
+            9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(DENOISE_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
         let wav_row_h =
             9.0 + 17.0 + 1.0 + para_height(p, ir - 48.0, &[(WAV_SUB, f_reg(11.5), INK_3)], 16.5, -0.02) + 9.0;
         let card_audio_h = 18.0
@@ -208,6 +227,8 @@ impl DashboardApp {
             + cue_row_h
             + 21.0
             + whisper_row_h
+            + 21.0
+            + denoise_row_h
             + 21.0
             + wav_row_h
             + 16.0;
@@ -234,6 +255,7 @@ impl DashboardApp {
             overlay_row_h,
             cue_row_h,
             whisper_row_h,
+            denoise_row_h,
             wav_row_h,
             card_audio_h,
             right_total,
@@ -788,10 +810,18 @@ impl DashboardApp {
         // engine switch
         Self::field_label(&p, rxi, y, "Engine");
         y += 17.0 + 7.0;
-        let eng_sel = if self.draft.model.engine == Engine::Cloud { 1 } else { 0 };
-        let (_, eng_click) = segmented(ui, Pos2::new(rxi, y), &["Local", "Cloud"], eng_sel, "engine_seg");
+        let eng_sel = match self.draft.model.engine {
+            Engine::Local => 0,
+            Engine::FastLocal => 1,
+            Engine::Cloud => 2,
+        };
+        let (_, eng_click) = segmented(ui, Pos2::new(rxi, y), &["Local", "Fast", "Cloud"], eng_sel, "engine_seg");
         if let Some(i) = eng_click {
-            let e = if i == 1 { Engine::Cloud } else { Engine::Local };
+            let e = match i {
+                1 => Engine::FastLocal,
+                2 => Engine::Cloud,
+                _ => Engine::Local,
+            };
             if e != self.draft.model.engine {
                 self.draft.model.engine = e;
                 self.draft_dirty = true;
@@ -942,8 +972,11 @@ impl DashboardApp {
             self.draft_dirty = true;
         }
 
-        // cloud engine / AI polish fields
-        if self.draft.model.engine == Engine::Cloud || self.draft.text.ai_polish {
+        // fast local / cloud engine / AI polish fields
+        if self.draft.model.engine == Engine::FastLocal
+            || self.draft.model.engine == Engine::Cloud
+            || self.draft.text.ai_polish
+        {
             y += m.ai_row_h + 10.0;
             p.line_segment(
                 [Pos2::new(rxi, y + 0.5), Pos2::new(rxi + ir, y + 0.5)],
@@ -965,7 +998,19 @@ impl DashboardApp {
                 changed
             };
             let mut dirty = false;
-            dirty |= field(&mut y, "API key", &mut self.draft.cloud.api_key, "cloud_key", true, "gsk_... (Groq) or sk-... (OpenAI)");
+            if self.draft.model.engine == Engine::FastLocal {
+                dirty |= field(
+                    &mut y,
+                    "Fast CLI (blank = greedy Whisper)",
+                    &mut self.draft.model.fast_cmd,
+                    "fast_cmd",
+                    false,
+                    "sherpa-onnx-offline ... {wav}",
+                );
+            }
+            if self.draft.model.engine == Engine::Cloud || self.draft.text.ai_polish {
+                dirty |= field(&mut y, "API key", &mut self.draft.cloud.api_key, "cloud_key", true, "gsk_... (Groq) or sk-... (OpenAI)");
+            }
             if self.draft.model.engine == Engine::Cloud {
                 dirty |= field(&mut y, "Cloud model", &mut self.draft.cloud.model, "cloud_model", false, "whisper-large-v3");
                 dirty |= field(&mut y, "Endpoint", &mut self.draft.cloud.url, "cloud_url", false, "https://.../v1/audio/transcriptions");
@@ -978,7 +1023,12 @@ impl DashboardApp {
                 self.draft_dirty = true;
             }
             y += 12.0 - 14.0;
-            let cloud_note_h = 20.0 + para_height(&p, ir - 45.0, &cloud_note_parts(), 17.6, -0.02);
+            let note_parts = if self.draft.model.engine == Engine::Cloud || self.draft.text.ai_polish {
+                cloud_note_parts()
+            } else {
+                fast_note_parts()
+            };
+            let cloud_note_h = 20.0 + para_height(&p, ir - 45.0, &note_parts, 17.6, -0.02);
             Self::draw_note(
                 &p,
                 Pos2::new(rxi, y),
@@ -988,7 +1038,7 @@ impl DashboardApp {
                 ROSE,
                 ROSE_NOTE_BG,
                 ROSE_NOTE_LINE,
-                &cloud_note_parts(),
+                &note_parts,
             );
         }
 
@@ -1108,6 +1158,28 @@ impl DashboardApp {
             self.draft_dirty = true;
         }
         y += m.whisper_row_h + 10.0;
+        p.line_segment(
+            [Pos2::new(rxi, y + 0.5), Pos2::new(rxi + ir, y + 0.5)],
+            Stroke::new(1.0, LINE_SOFT),
+        );
+        y += 11.0;
+        if draw_toggle_row(
+            ui,
+            &ctx,
+            &p,
+            rxi,
+            y,
+            ir,
+            m.denoise_row_h,
+            "opt_denoise",
+            "Noise suppression (RNNoise)",
+            DENOISE_SUB,
+            self.draft.audio.denoise,
+        ) {
+            self.draft.audio.denoise = !self.draft.audio.denoise;
+            self.draft_dirty = true;
+        }
+        y += m.denoise_row_h + 10.0;
         p.line_segment(
             [Pos2::new(rxi, y + 0.5), Pos2::new(rxi + ir, y + 0.5)],
             Stroke::new(1.0, LINE_SOFT),

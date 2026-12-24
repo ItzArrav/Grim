@@ -131,6 +131,7 @@ pub struct DashboardApp {
     pub(super) repl_right: String,
     pub(super) style_app: String,
     pub(super) style_rule: String,
+    pub(super) picker_target: Option<isize>,
 }
 
 /// Hands free pages back to the OS after the dashboard closes (the allocator keeps them otherwise).
@@ -164,8 +165,12 @@ pub fn spawn_manager(shared: Arc<Shared>, rx: Receiver<UiRequest>) {
         .spawn(move || {
             while let Ok(req) = rx.recv() {
                 match req {
-                    UiRequest::Open => {
+                    UiRequest::Open | UiRequest::OpenPasteLast(_) => {
+                        if let UiRequest::OpenPasteLast(hwnd) = req {
+                            *lock(&shared.picker_target_hwnd) = hwnd;
+                        }
                         if let Some(ctx) = lock(&shared.ui_ctx).as_ref() {
+                            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                             ctx.send_viewport_cmd(ViewportCommand::Focus);
                             ctx.request_repaint();
@@ -246,12 +251,22 @@ impl DashboardApp {
             .unwrap_or_default();
         let seen_notice = lock(&shared.notice).as_ref().map(|n| n.seq).unwrap_or(0);
         *lock(&shared.ui_ctx) = Some(cc.egui_ctx.clone());
+        let init_picker = {
+            let mut g = lock(&shared.picker_target_hwnd);
+            let v = *g;
+            *g = 0;
+            v
+        };
         // Dev helper: GRIM_UI_VIEW=settings|history|dictation + GRIM_UI_ABOUT=1 preview views.
-        let view = match std::env::var("GRIM_UI_VIEW").unwrap_or_default().as_str() {
-            "settings" => View::Settings,
-            "history" => View::History,
-            "models" => View::Models,
-            _ => View::Dictation,
+        let view = if init_picker != 0 {
+            View::History
+        } else {
+            match std::env::var("GRIM_UI_VIEW").unwrap_or_default().as_str() {
+                "settings" => View::Settings,
+                "history" => View::History,
+                "models" => View::Models,
+                _ => View::Dictation,
+            }
         };
         let show_about = std::env::var("GRIM_UI_ABOUT").map(|v| v == "1").unwrap_or(false);
         let dict_input = draft.text.dictionary.join(", ");
@@ -302,12 +317,23 @@ impl DashboardApp {
             repl_right: String::new(),
             style_app: String::new(),
             style_rule: String::new(),
+            picker_target: (init_picker != 0).then_some(init_picker),
         }
     }
 
     // ------------------------- frame plumbing -------------------------
 
     fn begin_frame(&mut self, ctx: &Context, now: f64) {
+        let pending_picker = {
+            let mut g = lock(&self.shared.picker_target_hwnd);
+            let v = *g;
+            *g = 0;
+            v
+        };
+        if pending_picker != 0 {
+            self.picker_target = Some(pending_picker);
+            self.goto(View::History);
+        }
         self.frame += 1;
         let dt = if self.last_time > 0.0 {
             (now - self.last_time).clamp(0.0, 0.25) as f32
@@ -384,7 +410,7 @@ impl DashboardApp {
             self.focus_search = true;
         }
 
-        // Esc: cancel capture -> close popups -> close about -> cancel recording.
+        // Esc: cancel capture -> close popups -> close about -> cancel recording -> close Paste Last.
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.capturing {
                 self.capturing = false;
@@ -399,6 +425,52 @@ impl DashboardApp {
                 self.show_about = false;
             } else if recording {
                 let _ = self.shared.app_tx.send(AppCommand::Cancel);
+            } else if let Some(hwnd) = self.picker_target.take() {
+                crate::foreground::focus_hwnd(hwnd);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+
+        // Quick 1-9 / Enter selection when opened via Paste Last shortcut.
+        if let Some(target_hwnd) = self.picker_target {
+            let want_search_focus = ctx.memory(|m| m.focused().is_some());
+            if !want_search_focus {
+                let mut picked: Option<usize> = None;
+                let num_keys = [
+                    Key::Num1,
+                    Key::Num2,
+                    Key::Num3,
+                    Key::Num4,
+                    Key::Num5,
+                    Key::Num6,
+                    Key::Num7,
+                    Key::Num8,
+                    Key::Num9,
+                ];
+                ctx.input_mut(|i| {
+                    if i.consume_key(Modifiers::NONE, Key::Enter) {
+                        picked = Some(0);
+                    } else {
+                        for (idx, k) in num_keys.iter().enumerate() {
+                            if i.consume_key(Modifiers::NONE, *k) {
+                                picked = Some(idx);
+                                break;
+                            }
+                        }
+                    }
+                });
+                if let Some(slot) = picked {
+                    let chosen = self
+                        .history_filter
+                        .get(slot)
+                        .and_then(|&ei| self.entry(ei))
+                        .map(|e| e.text);
+                    if let Some(text) = chosen {
+                        self.picker_target = None;
+                        let _ = self.shared.app_tx.send(AppCommand::PasteInto(target_hwnd, text));
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                }
             }
         }
 

@@ -61,23 +61,37 @@ impl Recording {
         max_secs: f32,
         pause_ms: u32,
     ) -> Option<(Vec<f32>, u32)> {
+        let (mic_16k, lb_opt) = self.drain_tracks_if_ready(min_secs, max_secs, pause_ms)?;
+        if let Some(lb_16k) = lb_opt {
+            return Some((mix_mono_16k(&mic_16k, &lb_16k), TARGET_RATE));
+        }
+        Some((mic_16k, TARGET_RATE))
+    }
+
+    /// Drains a completed chunk returning `(mic_16k, Some(loopback_16k))` for speaker diarization.
+    pub fn drain_tracks_if_ready(
+        &self,
+        min_secs: f32,
+        max_secs: f32,
+        pause_ms: u32,
+    ) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
         let mut guard = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         let split = find_chunk_split(&guard, self.rate, min_secs, max_secs, pause_ms)?;
         let chunk: Vec<f32> = guard.drain(..split).collect();
         drop(guard);
 
+        let chunk_secs = chunk.len() as f64 / self.rate.max(1) as f64;
+        let mic_16k = resample_to_16k(&chunk, self.rate);
         if let Some(ref lb) = self.loopback {
-            let chunk_secs = chunk.len() as f64 / self.rate.max(1) as f64;
-            let mic_16k = resample_to_16k(&chunk, self.rate);
             let lb_raw = lb.drain_duration(chunk_secs);
             let lb_16k = resample_to_16k(&lb_raw, lb.rate);
-            return Some((mix_mono_16k(&mic_16k, &lb_16k), TARGET_RATE));
+            return Some((mic_16k, Some(lb_16k)));
         }
-        Some((chunk, self.rate))
+        Some((mic_16k, None))
     }
 
-    /// Stops capture and returns (remaining mono samples, sample rate).
-    pub fn stop(self) -> (Vec<f32>, u32) {
+    /// Stops capture and returns `(mic_16k, Option<loopback_16k>)` for separated diarization.
+    pub fn stop_tracks(self) -> (Vec<f32>, Option<Vec<f32>>) {
         let Recording {
             stream,
             samples,
@@ -92,16 +106,23 @@ impl Recording {
         let data = std::mem::take(&mut *guard);
         drop(guard);
 
-        if let Some(lb) = loopback {
-            let mic_16k = resample_to_16k(&data, rate);
+        let mic_16k = resample_to_16k(&data, rate);
+        let lb_opt = loopback.map(|lb| {
             let (lb_raw, lb_rate) = lb.take_remaining();
-            if lb_raw.is_empty() {
-                return (mic_16k, TARGET_RATE);
+            resample_to_16k(&lb_raw, lb_rate)
+        });
+        (mic_16k, lb_opt)
+    }
+
+    /// Stops capture and returns (remaining mono samples, sample rate).
+    pub fn stop(self) -> (Vec<f32>, u32) {
+        let (mic_16k, lb_opt) = self.stop_tracks();
+        if let Some(lb_16k) = lb_opt {
+            if !lb_16k.is_empty() {
+                return (mix_mono_16k(&mic_16k, &lb_16k), TARGET_RATE);
             }
-            let lb_16k = resample_to_16k(&lb_raw, lb_rate);
-            return (mix_mono_16k(&mic_16k, &lb_16k), TARGET_RATE);
         }
-        (data, rate)
+        (mic_16k, TARGET_RATE)
     }
 }
 
@@ -529,6 +550,44 @@ pub fn boost_quiet_audio(samples: &mut [f32]) {
     }
 }
 
+/// Runs pure-Rust RNNoise (`nnnoiseless`) denoising over 16 kHz mono audio in-place.
+/// Upsamples cleanly 3x to 48 kHz (RNNoise's native rate), filters 10 ms frames, and downsamples.
+pub fn denoise_16k(samples: &mut [f32]) {
+    if samples.len() < 160 {
+        return;
+    }
+    const FRAME: usize = 480; // nnnoiseless native 48 kHz 10 ms frame
+    let n = samples.len();
+    let up_len = n * 3;
+    let mut up = Vec::with_capacity(up_len + FRAME);
+    for i in 0..n {
+        let a = samples[i] * 32768.0;
+        let b = samples.get(i + 1).copied().unwrap_or(samples[i]) * 32768.0;
+        up.push(a);
+        up.push(a + (b - a) * (1.0 / 3.0));
+        up.push(a + (b - a) * (2.0 / 3.0));
+    }
+    let rem = up.len() % FRAME;
+    if rem != 0 {
+        up.resize(up.len() + (FRAME - rem), 0.0);
+    }
+
+    let mut state = nnnoiseless::DenoiseState::new();
+    let mut out_frame = [0.0f32; FRAME];
+    let mut filtered = Vec::with_capacity(up.len());
+    for chunk in up.chunks_exact(FRAME) {
+        state.process_frame(&mut out_frame, chunk);
+        filtered.extend_from_slice(&out_frame);
+    }
+
+    let inv = 1.0 / (3.0 * 32768.0);
+    for (i, dst) in samples.iter_mut().enumerate() {
+        let j = i * 3;
+        let avg = (filtered[j] + filtered[j + 1] + filtered[j + 2]) * inv;
+        *dst = avg.clamp(-1.0, 1.0);
+    }
+}
+
 /// Cheap box-filter + linear interpolation resampler to 16 kHz mono.
 /// Good enough for speech; swap for `rubato` if you ever want studio quality.
 pub fn resample_to_16k(input: &[f32], from: u32) -> Vec<f32> {
@@ -679,5 +738,16 @@ mod tests {
         let after = rms(&quiet);
         assert!(after > before * 5.0);
         assert!(quiet.iter().all(|s| s.abs() < 0.99));
+    }
+
+    #[test]
+    fn denoise_16k_preserves_length_and_speech_energy() {
+        let mut buf: Vec<f32> = (0..1600)
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 16000.0).sin())
+            .collect();
+        denoise_16k(&mut buf);
+        assert_eq!(buf.len(), 1600);
+        assert!(rms(&buf) > 0.05);
+        assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
     }
 }

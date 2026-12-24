@@ -154,7 +154,16 @@ impl DashboardApp {
                 Some(RowMenuState { idx, anchor: kebab })
             };
         } else if row_resp.clicked() {
-            self.copy_text(&e.text);
+            if let Some(hwnd) = self.picker_target.take() {
+                let _ = self
+                    .shared
+                    .app_tx
+                    .send(crate::state::AppCommand::PasteInto(hwnd, e.text.clone()));
+                ui.ctx()
+                    .send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+            } else {
+                self.copy_text(&e.text);
+            }
         }
         let _ = clickable(row_resp, true);
         let _ = hint(clickable(kebab_resp, true), "More");

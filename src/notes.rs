@@ -80,6 +80,15 @@ impl MeetingNote {
     }
 
     pub fn append_segment(&mut self, offset_secs: u64, text: &str) -> Result<()> {
+        self.append_labeled_segment(offset_secs, None, text)
+    }
+
+    pub fn append_labeled_segment(
+        &mut self,
+        offset_secs: u64,
+        speaker: Option<&str>,
+        text: &str,
+    ) -> Result<()> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Ok(());
@@ -89,7 +98,10 @@ impl MeetingNote {
             .append(true)
             .open(&self.path)
             .with_context(|| format!("opening {}", self.path.display()))?;
-        writeln!(file, "- [{}] {trimmed}", fmt_mmss(offset_secs))?;
+        match speaker {
+            Some(who) => writeln!(file, "- [{}] **{who}:** {trimmed}", fmt_mmss(offset_secs))?,
+            None => writeln!(file, "- [{}] {trimmed}", fmt_mmss(offset_secs))?,
+        }
         self.words += trimmed.split_whitespace().count();
         Ok(())
     }

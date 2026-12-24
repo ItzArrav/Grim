@@ -35,6 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub enum HotkeyEvent {
     Pressed,
     Released,
+    PasteLast,
 }
 
 const MOD_SHIFT: u32 = 1;
@@ -250,6 +251,7 @@ fn key_vk(name: &str) -> Option<u32> {
 /// Packed active trigger: `main_vk << 32 | required_mods`. 0 = no trigger installed.
 /// An atomic so the Settings UI can rebind the hotkey live without reinstalling the hook.
 static ACTIVE_TRIGGER: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_PASTE_LAST: AtomicU64 = AtomicU64::new(0);
 static TRIGGER_GEN: AtomicU64 = AtomicU64::new(0);
 static EVENTS: OnceLock<Sender<HotkeyEvent>> = OnceLock::new();
 
@@ -279,8 +281,17 @@ pub fn set_trigger(trigger: Trigger) {
     TRIGGER_GEN.fetch_add(1, Ordering::Release);
 }
 
+/// Sets or clears the secondary global Paste Last trigger (e.g. `ctrl+alt+v`).
+pub fn set_paste_last(trigger: Option<Trigger>) {
+    ACTIVE_PASTE_LAST.store(trigger.map(pack).unwrap_or(0), Ordering::Release);
+}
+
 fn active_trigger() -> Option<Trigger> {
     unpack(ACTIVE_TRIGGER.load(Ordering::Acquire))
+}
+
+fn active_paste_last() -> Option<Trigger> {
+    unpack(ACTIVE_PASTE_LAST.load(Ordering::Acquire))
 }
 
 #[cfg(not(windows))]
@@ -290,6 +301,7 @@ use anyhow::bail;
 thread_local! {
     /// True while the trigger key is held down and owned (swallowed) by us.
     static MAIN_DOWN: Cell<bool> = const { Cell::new(false) };
+    static PASTE_DOWN: Cell<bool> = const { Cell::new(false) };
     static SEEN_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -472,6 +484,23 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     if let Some(tx) = EVENTS.get() {
                         let _ = tx.send(HotkeyEvent::Released);
                     }
+                    return 1;
+                }
+            }
+        }
+        if let Some(pl) = active_paste_last() {
+            let is_down_ev = wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize;
+            let is_up_ev = wparam == WM_KEYUP as usize || wparam == WM_SYSKEYUP as usize;
+            if (is_down_ev || is_up_ev) && kb.vkCode == pl.main_vk {
+                let held = PASTE_DOWN.with(|c| c.get());
+                if is_down_ev && !injected && !held && pl.matches_mods(current_mods(&pl)) {
+                    PASTE_DOWN.with(|c| c.set(true));
+                    if let Some(tx) = EVENTS.get() {
+                        let _ = tx.send(HotkeyEvent::PasteLast);
+                    }
+                    return 1;
+                } else if is_up_ev && held {
+                    PASTE_DOWN.with(|c| c.set(false));
                     return 1;
                 }
             }
@@ -707,6 +736,21 @@ mod linux_evdev {
                                 mods_string(mods_all)
                             );
                             continue;
+                        }
+
+                        let mut paste_held = false;
+                        if let Some(pl) = active_paste_last() {
+                            if let Some(pl_code) = vk_to_linux_code(pl.main_vk) {
+                                if ev.code == pl_code {
+                                    if down && !paste_held && pl.matches_mods(mods_all) {
+                                        paste_held = true;
+                                        let _ = tx.send(HotkeyEvent::PasteLast);
+                                    } else if !down {
+                                        paste_held = false;
+                                    }
+                                    let _ = paste_held;
+                                }
+                            }
                         }
 
                         let Some(tr) = active_trigger() else {

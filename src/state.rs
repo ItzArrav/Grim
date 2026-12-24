@@ -239,6 +239,8 @@ pub fn discover_models(config_path: &Path, cfg: &Config) -> Vec<ModelInfo> {
 #[derive(Debug, Clone, Copy)]
 pub enum UiRequest {
     Open,
+    /// Open directly to the Paste Last quick picker (restoring `target_hwnd` if pasted).
+    OpenPasteLast(isize),
     /// Ask the dashboard to close itself (the UI then frees its memory).
     #[allow(dead_code)]
     Close,
@@ -257,6 +259,8 @@ pub enum AppCommand {
     Hotkey(crate::hotkey::HotkeyEvent),
     /// Drop the current recording without transcribing.
     Cancel,
+    /// Paste a chosen history entry back into `target_hwnd` (from Ctrl+Alt+V Paste Last).
+    PasteInto(isize, String),
     /// Persist a new config, apply it live, and rebuild the model list.
     SaveConfig(Box<Config>),
     Quit,
@@ -288,6 +292,10 @@ pub struct Shared {
     pub tray_wake: Mutex<Option<Sender<()>>>,
     /// Wake channel for the layered bottom pill overlay thread.
     pub overlay_tx: Mutex<Option<Sender<()>>>,
+    /// Latest live partial transcript tail shown inside the floating pill while speaking.
+    pub partial_text: Mutex<String>,
+    /// Target foreground window handle captured when opening the Paste Last picker.
+    pub picker_target_hwnd: Mutex<isize>,
 }
 
 impl Shared {
@@ -319,7 +327,21 @@ impl Shared {
             tray_status: AtomicU32::new(0),
             tray_wake: Mutex::new(None),
             overlay_tx: Mutex::new(None),
+            partial_text: Mutex::new(String::new()),
+            picker_target_hwnd: Mutex::new(0),
         })
+    }
+
+    pub fn show_paste_last(&self, target_hwnd: isize) {
+        *lock(&self.picker_target_hwnd) = target_hwnd;
+        if let Some(ctx) = lock(&self.ui_ctx).as_ref() {
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        } else {
+            let _ = self.ui_tx.send(UiRequest::OpenPasteLast(target_hwnd));
+        }
     }
 
     /// Opens the dashboard, or raises it when it is already open (queuing another open would
@@ -345,6 +367,11 @@ impl Shared {
 
     pub fn set_overlay_wake(&self, tx: Sender<()>) {
         *lock(&self.overlay_tx) = Some(tx);
+    }
+
+    pub fn set_partial_text(&self, text: &str) {
+        *lock(&self.partial_text) = text.to_string();
+        self.notify();
     }
 
     pub fn notify(&self) {

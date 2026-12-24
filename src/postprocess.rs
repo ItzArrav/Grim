@@ -1114,14 +1114,25 @@ pub fn parse_web_query(text: &str) -> Option<(String, &'static str)> {
     None
 }
 
-/// Finds a configured per-app or per-profile style rule (`app` match beats profile match).
+/// Finds a configured per-app, per-site, or per-profile style rule (`site` beats `app`, which beats `profile`).
 pub fn find_style(
     app: &str,
+    site: Option<&str>,
     profile: crate::foreground::AppProfile,
     styles: &[(String, String)],
 ) -> Option<String> {
     if styles.is_empty() {
         return None;
+    }
+    if let Some(site_name) = site {
+        let site_l = site_name.trim().to_ascii_lowercase();
+        for (target, rule) in styles {
+            let t = target.trim().to_ascii_lowercase();
+            let r = rule.trim();
+            if !t.is_empty() && !r.is_empty() && t == site_l {
+                return Some(r.to_string());
+            }
+        }
     }
     let app_l = app.trim().to_ascii_lowercase();
     let prof_l = match profile {
@@ -1919,9 +1930,18 @@ mod tests {
         let styles = vec![
             ("Chat".into(), "lowercase, casual".into()),
             ("Discord".into(), "lowercase, no period".into()),
+            ("Gmail".into(), "formal email".into()),
         ];
-        let matched = find_style("Discord", crate::foreground::AppProfile::Chat, &styles).unwrap();
+        let matched = find_style("Discord", None, crate::foreground::AppProfile::Chat, &styles).unwrap();
         assert_eq!(matched, "lowercase, no period");
         assert_eq!(apply_local_style("Hey Team.", &matched), "hey team");
+        let site_matched = find_style(
+            "Chrome",
+            Some("Gmail"),
+            crate::foreground::AppProfile::Browser,
+            &styles,
+        )
+        .unwrap();
+        assert_eq!(site_matched, "formal email");
     }
 }

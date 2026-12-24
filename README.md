@@ -25,18 +25,18 @@ chmod +x scripts/install-linux.sh
 
 ## What it does today
 
-- **Global hotkey (`WH_KEYBOARD_LL`) + UI fallback**: push-to-talk or toggle mode, Copilot key (`F23` / `Win+Shift+F23` / scan code `0x6E`) supported out of the box, live rebindable in Settings.
-- **Vulkan GPU acceleration + pause-based streaming chunks**: long dictations transcribe at pauses in the background (~8-14 s chunks) while you keep speaking, cutting post-release wait to ~1-2 s even with `large-v3-turbo-q5_0` + `beam_size = 5`.
+- **Global hotkey (`WH_KEYBOARD_LL`) + `Paste Last` picker (`Ctrl+Alt+V`)**: push-to-talk or toggle mode, Copilot key (`F23` / `Win+Shift+F23` / scan code `0x6E`) supported out of the box, plus `Ctrl+Alt+V` (`paste_last`) to pick & paste any recent dictation back into your previous window.
+- **Vulkan GPU acceleration, `Fast` engine & live partial words**: long dictations transcribe at pauses in the background (~8-14 s chunks) and stream completed words live right inside the floating pill (`large-v3-turbo-q5_0` stays crisp). Pick `fast_local` in Settings for greedy Whisper (`beam_size = 1`) or hook up an external fast CLI (`sherpa-onnx-offline`, Parakeet, SenseVoice via `[model] fast_cmd`).
 - **Voice commands & inline editing (100% local)**:
   - **Immediate / delayed send & web search**: say `"enter"`, `"send"`, `"send it"`, `"send after 30 seconds"`, or `"search google/perplexity for ..."` to deliver+enter, count down safely in the tray, or launch a browser search.
   - **Command Mode on highlighted text (with Cloud AI polish)**: highlight text in any app and say `"make this concise"`, `"make it formal"`, `"fix grammar"`, `"turn this into bullets"`, `"summarize this"`, or `"translate to Spanish"`, or generate drafts via `"write a ..."`.
   - **Edit & selection commands**: `"undo that"`, `"delete that"`, `"scratch that"`, `"select all"`, `"copy that"`, `"cut that"`, `"paste that"`.
   - **Mid-sentence self-corrections & formatting**: `"scratch that"`, `"wait no"`, `"actually no"`, `"or rather"`, `"no wait"` replace the preceding slip cleanly; `"new line"` / `"new paragraph"` insert breaks; `"first ... second ... third ..."`, `"number one ... number two ..."`, and `"bullet ... bullet ..."` format into multi-line lists.
   - **Spoken links & loop deduplication**: converts `"github dot com"` / `"https colon slash slash ..."` into clean URLs and collapses Whisper repetition loops or doubled tail clauses.
-- **Cross-app context awareness**: detects the active window (`Chat`, `Terminal`, `Code`, `Browser`, `Document`) so shell commands and short chat messages don't get awkward trailing periods.
-- **Per-app writing styles, Personal Dictionary, Snippets & Replacements**: define tone rules per app/category (e.g. `Chat -> casual, lowercase` or custom Cloud AI tone prompts), bias custom words, expand spoken triggers, and replace misrecognitions right from Settings.
-- **Whisper mode (quiet speaking) & Romanized Hinglish**: enable **Whisper mode** in Settings to amplify soft late-night whispering cleanly, pick any Whisper ISO language code (`en`, `hi`, `es`, `fr`, `de`, `ja`, `zh`, `ar`, ...), or flip **Romanized Hinglish** on with one click.
-- **Meeting Notetaker (Mic + WASAPI system audio loopback)**: capture live meetings with microphone + system audio loopback straight to timestamped Markdown under `notes/meeting-YYYY-MM-DD-HHMM.md` from the tray or dashboard.
+- **Zero-LLM Browser & IDE Project Context**: detects web apps from browser window titles (`Gmail`, `GitHub`, `WhatsApp`, `YouTube`, `Slack`, `Notion`, etc.) so per-app styles match per-website, and reads recent filenames from your focused IDE workspace (`workspace_dirs`) to bias Whisper prompts accurately on code identifiers.
+- **Dual-Speaker Meeting Notetaker (`You` vs `Remote`)**: separates microphone and WASAPI / PipeWire loopback streams before transcription, writing `**You:**` and `**Remote:**` into `notes/meeting-YYYY-MM-DD-HHMM.md` with zero extra ML models.
+- **Pure-Rust RNNoise denoiser (`audio.denoise = true`)**: suppresses laptop fan/room hiss cleanly via `nnnoiseless` before transcription, boosting Whisper mode clarity.
+- **Local HTTP API (`--serve [port]`) & Linux/Windows CI releases**: pass `--serve` (default `127.0.0.1:7865`) or set `[server] port` so agents/scripts can hit `/status`, `/history`, `/toggle`, `/meeting`, `/cancel`; tagged releases build `.deb`, `.rpm`, `.tar.gz`, and `grim.exe` via GitHub Actions.
 - **Optional Cloud engine & AI text polish (off by default)**: any OpenAI-compatible transcription (`/audio/transcriptions`) or chat (`/chat/completions`, Groq by default) endpoint for spoken rewrites (`"rewrite formally..."`, `"make this a bullet list..."`) and automatic meeting summaries — zero extra local RAM.
 - **OS startup**: toggle **Launch at login** (`HKCU\...\Run\Grim` on Windows, `~/.config/autostart/grim.desktop` on Linux) to start silently in the background tray without opening a window.
 - **Floating ambient pill & sound cues**: click-through Win32 layered bottom pill (`WS_EX_NOACTIVATE`) with live reactive waveform bars, soft edge aura, and gentle start/stop audio chimes (0% CPU and hidden when idle; toggleable in Settings).
@@ -103,16 +103,21 @@ overlay = true             # floating bottom waveform pill + soft edge aura whil
 [hotkey]
 trigger = "copilot"        # copilot | right_ctrl | capslock | f13..f24 | pause | any combo e.g. "ctrl+alt+space"
 mode = "push_to_talk"      # push_to_talk (hold) | toggle (press to start, press again to stop)
+paste_last = "ctrl+alt+v"  # global shortcut to pick & paste from history back into your previous app
 
 [model]
-engine = "local"           # local (whisper.cpp here) | cloud (see [cloud])
+engine = "local"           # local (whisper.cpp) | fast_local (greedy / fast_cmd) | cloud (see [cloud])
 path = "models/ggml-base-q5_1.bin"
+fast_cmd = ""              # optional CLI for fast_local, e.g. "sherpa-onnx-offline ... {wav}"
 language = "auto"          # auto | en | hi
 threads = 4                # 4 is a good default on laptops; 8 can help CPU-only runs
 unload_after_minutes = 0   # 0 = keep resident; >0 unloads the model after N idle minutes
 flash_attn = false         # off by default (slower on Vulkan GPU builds)
 use_gpu = true             # use Vulkan GPU when built with `--features gpu` (falls back to CPU)
 beam_size = 5              # 5 protects accuracy and resists repetition loops
+
+[server]
+port = 0                   # set e.g. 7865 or run `grim --serve` for 127.0.0.1 HTTP API
 
 [cloud]                    # only used when engine = "cloud" or text.ai_polish = true
 url = "https://api.groq.com/openai/v1/audio/transcriptions"
@@ -131,6 +136,7 @@ max_seconds = 120
 wav_dir = ""               # e.g. "clips" to dump every recording as 16 kHz WAV
 sound_cue = true           # subtle soft chime when dictation starts and stops
 whisper_mode = false       # boost quiet whispering audio and lower silence threshold
+denoise = true             # pure-Rust RNNoise noise suppression before transcription
 
 [text]
 initial_prompt = ""        # leave empty for auto language (see Hindi notes)
@@ -139,6 +145,7 @@ snippets = []              # e.g. [["my email", "you@example.com"]]
 replacements = []          # e.g. [["whisper flow", "Wispr Flow"]]
 styles = []                # e.g. [["Chat", "casual, lowercase"], ["Gmail", "warm formal email"]]
 hinglish_latin = false     # true = write Hindi/Hinglish in Latin script instead of Devanagari
+workspace_dirs = []        # extra project directories whose filenames bias Whisper in IDEs
 remove_fillers = true      # drop "um", "uh", "hmm", "ah", ... (English + Hindi)
 fillers = []               # extra whole words to drop, e.g. ["basically", "matlab"]
 voice_commands = true      # "enter", "send after X", edit shortcuts, inline edits, spoken lists

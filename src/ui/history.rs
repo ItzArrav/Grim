@@ -33,7 +33,12 @@ impl DashboardApp {
 
     pub(super) fn draw_history(&mut self, ui: &mut Ui, area: Rect) {
         let p = ui.painter().clone();
-        let (left, right, top) = Self::page_head(&p, area, "History", self.compact);
+        let heading = if self.picker_target.is_some() {
+            "Paste Last"
+        } else {
+            "History"
+        };
+        let (left, right, top) = Self::page_head(&p, area, heading, self.compact);
         let w = right - left;
 
         // tools: search + clear (search left, action at the right edge, like the mock)
@@ -57,17 +62,18 @@ impl DashboardApp {
             "Search history",
             Id::unique("search_history"),
         );
+        let sub_text = if self.picker_target.is_some() {
+            "Press 1-9, Enter, or click a row to paste into the previous window (Esc cancels)."
+        } else {
+            "Every dictation stays on this machine. Search it, replay it, copy it."
+        };
         if !self.compact {
             Self::page_sub(
                 &p,
                 left,
                 top,
                 search_rect.left() - left - 16.0,
-                &[(
-                    "Every dictation stays on this machine. Search it, replay it, copy it.",
-                    f_reg(13.0),
-                    INK_3,
-                )],
+                &[(sub_text, f_reg(13.0), INK_3)],
             );
         }
         if button(ui, clear_rect, label, Some(Icon::X), kind, has_entries, "clear_history_btn").clicked()
