@@ -325,6 +325,15 @@ pub fn layout_paragraph(
     layout_paragraph_rows(p, max_width, halign, line_height, tracking, 0, parts)
 }
 
+/// Maps `0` ("unlimited") to `usize::MAX` for `epaint::text::TextWrapping`.
+fn effective_max_rows(max_rows: usize) -> usize {
+    if max_rows == 0 {
+        usize::MAX
+    } else {
+        max_rows
+    }
+}
+
 /// Like [`layout_paragraph`] but clamps to `max_rows` rows with an ellipsis (0 = unlimited).
 pub fn layout_paragraph_rows(
     p: &Painter,
@@ -337,7 +346,7 @@ pub fn layout_paragraph_rows(
 ) -> Arc<Galley> {
     let mut job = LayoutJob::default();
     job.wrap.max_width = max_width;
-    job.wrap.max_rows = max_rows;
+    job.wrap.max_rows = effective_max_rows(max_rows);
     if max_rows > 0 {
         job.wrap.overflow_character = Some('\u{2026}');
     }
@@ -956,3 +965,14 @@ pub fn popup_menu(
 }
 
 // Re-export for convenience in sibling modules.
+
+#[cfg(test)]
+mod tests {
+    use super::effective_max_rows;
+
+    #[test]
+    fn zero_max_rows_means_unlimited_for_epaint() {
+        assert_eq!(effective_max_rows(0), usize::MAX);
+        assert_eq!(effective_max_rows(2), 2);
+    }
+}
